@@ -17,14 +17,14 @@ if [[ ! "$LABEL" =~ ^[A-Za-z0-9_.-]+$ ]]; then
     exit 2
 fi
 
-ENV_FILE=${BACKUP_GUARD_ENV_FILE:-/Users/alfredpennyworth/.hermes/.env}
+ENV_FILE=${BACKUP_GUARD_ENV_FILE:-$HOME/.hermes/.env}
 if [[ -r "$ENV_FILE" ]]; then
     # shellcheck disable=SC1090 -- deployment-specific credential file
     source "$ENV_FILE"
 fi
 
-SLACK_CHANNEL=${SLACK_CHANNEL:-C0ADZGK58PL} # #error-logs
-HB_DIR=${BACKUP_HEARTBEAT_DIR:-/Users/alfredpennyworth/.local/var/backup-heartbeats}
+SLACK_CHANNEL=${SLACK_CHANNEL:-}
+HB_DIR=${BACKUP_HEARTBEAT_DIR:-$HOME/.local/var/backup-heartbeats}
 mkdir -p "$HB_DIR"
 chmod 700 "$HB_DIR"
 
@@ -50,8 +50,9 @@ else
     chmod 600 "$HB_DIR/$LABEL.fail"
     rm -f -- "$HB_DIR/$LABEL.ok"
     TAILOUT=$(tail -20 "$OUT")
-    if [[ -n ${SLACK_BOT_TOKEN:-} ]]; then
-        text=":rotating_light: *backup job FAILED*: \`$LABEL\` rc=$rc on bat-studio ($(date '+%Y-%m-%d %H:%M %Z'))"$'\n'"started $START"$'\n'"\`\`\`"$'\n'"$TAILOUT"$'\n'"\`\`\`"
+    if [[ -n ${SLACK_BOT_TOKEN:-} && -n ${SLACK_CHANNEL:-} ]]; then
+        host_label=$(hostname -s 2>/dev/null || echo host)
+        text=":rotating_light: *backup job FAILED*: \`$LABEL\` rc=$rc on ${host_label} ($(date '+%Y-%m-%d %H:%M %Z'))"$'\n'"started $START"$'\n'"\`\`\`"$'\n'"$TAILOUT"$'\n'"\`\`\`"
         payload=$(SLACK_CHANNEL="$SLACK_CHANNEL" TEXT="$text" python3 -c \
             'import json,os;print(json.dumps({"channel":os.environ["SLACK_CHANNEL"],"text":os.environ["TEXT"]}))')
         curl -fsS -X POST https://slack.com/api/chat.postMessage \

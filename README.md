@@ -31,15 +31,18 @@ Adapt the role labels (`rag`, `voice`) to whatever workloads your GPU nodes run.
 
 | File | Purpose |
 |------|---------|
-| `alfred-backup.sh` | Cold backup. Pulls RAG + voice workloads from Sparks, collects Mac Studio configs, pushes everything to both nodes. |
-| `scripts/config-backup.sh` | Fail-closed, secret-excluding Studio configuration snapshot to a credential-free SSH/verified-HTTPS remote. |
+| `alfred-backup.sh` | Versioned cold backup. Creates immutable, SHA-256-verified snapshot generations (`snapshots/<TS>/` + atomic `latest` symlink) across both GPU nodes so source deletions never erase prior recoverable generations. |
+| `scripts/config-backup.sh` | Fail-closed, secret-excluding configuration snapshot to a credential-free SSH/verified-HTTPS remote, enforced by content-based secret scanning on staged files and pending commits. |
+| `scripts/secret-scan.py` | Dependency-free content-based secret scanner used by `scripts/config-backup.sh` to block private keys, provider tokens, credentialed URLs, and YAML/plist inline secrets. |
 | `scripts/backup-guard.sh` | Preserves the wrapped backup status and advances a heartbeat only after genuine success. |
-| `scripts/k3s-backup.sh` | Encrypts the k3s datastore and Sealed Secrets controller keys with `age`; omits ordinary Kubernetes Secrets. |
-| `scripts/k3s-RESTORE.md` | Required restore/legacy-plaintext cleanup and drill procedure. |
+| `scripts/sqlite-safe-backup.sh` | Fail-closed SQLite backup helper: refuses missing/empty sources before calling `sqlite3`, opens read-only via URI, and verifies `PRAGMA integrity_check` plus non-empty schema/rows. |
+| `scripts/k3s-backup.sh` | Encrypts the validated k3s datastore and Sealed Secrets controller keys with `age`; gates publication and retention on complete-generation verification; omits ordinary Kubernetes Secrets. |
+| `scripts/k3s-restore.sh` | Executable restore and isolated restore-drill script: verifies SHA-256 manifests, decrypts age artifacts, validates SQLite schema/integrity, and stages mode-`0600` files in an isolated target directory. |
+| `scripts/k3s-RESTORE.md` | Required restore/legacy-plaintext cleanup and isolated drill procedure. |
 | `scripts/alfred-status-api.py` | Loopback-only, fail-closed bearer-authenticated read-only status bridge. |
 | `alfred-health.sh` | HTTP + SSH health checks across the whole cluster. |
-| `setup-monitoring.sh` | Installs `node_exporter` (all machines) + DCGM GPU exporter (Sparks). Interactive, machine-by-machine. |
-| `check-bindings.sh` | Audits which services are on 0.0.0.0 vs Tailscale-only. Shows fix commands. |
+| `setup-monitoring.sh` | Installs `node_exporter` (checksum-verified) + DCGM GPU exporter (digest-pinned) bound strictly to private/Tailscale IPs with verified socket-scope postconditions. |
+| `check-bindings.sh` | Audits which services (including `:9100`/`:9400` exporters) are on 0.0.0.0 vs Tailscale-only. Shows fix commands. |
 | `prometheus-scrape-config.yml` | Snippet to add to your `prometheus.yml` for new scrape targets. |
 | `alfred-infrastructure-dashboard.json` | Grafana dashboard: CPU, memory, disk, network, GPU temp/util/memory/power, uptime, status. |
 | `context-bench.py` | Context-window benchmark for mlx-vlm (TTFT, throughput, page-out pressure across 4K–128K). |
@@ -70,10 +73,15 @@ export STUDIO_HOST="you@100.x.y.z"         # Mac Studio
 export SPARK_A_HOST="user@100.x.y.z"       # Spark A — RAG node
 export SPARK_B_HOST="user@100.x.y.z"       # Spark B — Voice node
 
-# Raw Tailscale IPs (used in binding audits and health checks)
+# Raw Tailscale / private bind IPs (used in setup-monitoring.sh, binding audits, and health checks)
 export STUDIO_IP="100.x.y.z"
 export SPARK_A_IP="100.x.y.z"
 export SPARK_B_IP="100.x.y.z"
+
+# k3s disaster-recovery backup (scripts/k3s-backup.sh — required, no defaults)
+export K3S_BACKUP_SPARK="user@100.x.y.z"                # k3s control-plane SSH target
+export K3S_BACKUP_NAS="user@nas.your-tailnet.ts.net"    # off-box NAS SSH target
+export K3S_BACKUP_NAS_DEST="/volume1/Backups/k3s"       # remote directory on NAS
 ```
 
 The `prometheus-scrape-config.yml` file uses `<SPARK_A_IP>` / `<SPARK_B_IP>`
@@ -115,12 +123,16 @@ match.
    `prometheus.yml`, replace `<SPARK_A_IP>`/`<SPARK_B_IP>`, restart Prometheus.
 4. **Import Grafana dashboard** — Grafana → Dashboards → Import → Upload
    `alfred-infrastructure-dashboard.json`.
-5. **Set up backups** — `chmod +x alfred-backup.sh`, test with
+5. **Set up versioned backups** — `chmod +x alfred-backup.sh`, test with
    `./alfred-backup.sh --dry-run`, then cron:
    ```
-   # On Mac Studio crontab:
+   # On Mac Studio crontab (retains 7 immutable SHA-256-verified generations by default):
    0 3 * * * /path/to/alfred-backup.sh >> /tmp/alfred-backup-cron.log 2>&1
    ```
+   Each run writes a new immutable generation under `~/$BACKUP_DIR/snapshots/<TIMESTAMP>/`
+   with `SHA256SUMS` and `MANIFEST.txt`, advancing `latest` only after verification.
+   To restore a file deleted after an earlier backup, copy it from an earlier
+   `snapshots/<TIMESTAMP>/` generation after verifying `SHA256SUMS`.
 6. **Benchmark your context window** — `python3 context-bench.py` (from the
    Mac Studio, pointed at your mlx-vlm proxy) to find the largest context
    that runs without swap pressure.

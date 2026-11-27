@@ -24,13 +24,13 @@ check_spark() {
     echo "=== $label ==="
     ssh "$host" << 'REMOTE'
 echo "Listening on 0.0.0.0 (exposed to LAN):"
-ss -tlnp 2>/dev/null | grep -E '0\.0\.0\.0:(8080|8082|8090|9000|9001|4317|9090|3000)\b' || echo "  (none)"
+ss -tlnp 2>/dev/null | grep -E '(0\.0\.0\.0|\*|\[::\]):(8080|8082|8090|9000|9001|9100|9400|4317|9090|3000)\b' || echo "  (none)"
 echo ""
 echo "Listening on 127.0.0.1 or Tailscale only (safe):"
-ss -tlnp 2>/dev/null | grep -E '(127\.0\.0\.1|100\.):.*(8080|8082|8090|9000|9001|4317|9090|3000)\b' || echo "  (none)"
+ss -tlnp 2>/dev/null | grep -E '(127\.0\.0\.1|100\.):.*(8080|8082|8090|9000|9001|9100|9400|4317|9090|3000)\b' || echo "  (none)"
 echo ""
 echo "All listeners on service ports:"
-ss -tlnp 2>/dev/null | grep -E ':(8080|8082|8090|9000|9001|4317|9090|3000)\b' || echo "  (none)"
+ss -tlnp 2>/dev/null | grep -E ':(8080|8082|8090|9000|9001|9100|9400|4317|9090|3000)\b' || echo "  (none)"
 REMOTE
 }
 
@@ -38,13 +38,13 @@ check_local_mac() {
     echo ""
     echo "=== Mac Studio (local) ==="
     echo "All listeners on service ports:"
-    lsof -iTCP -sTCP:LISTEN -nP 2>/dev/null | grep -E ':(8080|8082|8090|9000|9001|4317|9090|3000) ' || echo "  (none — are services running?)"
+    lsof -iTCP -sTCP:LISTEN -nP 2>/dev/null | grep -E ':(8080|8082|8090|9000|9001|9100|9400|4317|9090|3000) ' || echo "  (none — are services running?)"
     echo ""
     echo "Bound to *: (exposed to LAN):"
-    lsof -iTCP -sTCP:LISTEN -nP 2>/dev/null | grep -E ':(8080|8082|8090|9000|9001|4317|9090|3000) ' | grep '\*:' || echo "  (none)"
+    lsof -iTCP -sTCP:LISTEN -nP 2>/dev/null | grep -E ':(8080|8082|8090|9000|9001|9100|9400|4317|9090|3000) ' | grep '\*:' || echo "  (none)"
     echo ""
     echo "Bound to 127.0.0.1 or Tailscale (safe):"
-    lsof -iTCP -sTCP:LISTEN -nP 2>/dev/null | grep -E ':(8080|8082|8090|9000|9001|4317|9090|3000) ' | grep -E '(127\.0\.0\.1|100\.)' || echo "  (none)"
+    lsof -iTCP -sTCP:LISTEN -nP 2>/dev/null | grep -E ':(8080|8082|8090|9000|9001|9100|9400|4317|9090|3000) ' | grep -E '(127\.0\.0\.1|100\.)' || echo "  (none)"
 }
 
 echo "Service Binding Audit"

@@ -1,15 +1,21 @@
 #!/usr/bin/env bash
-# Daily secret-free snapshot of bat-studio configuration -> private Forgejo.
+# Daily secret-free snapshot of host configuration -> private Git remote.
 #
-# Live credentials are deliberately excluded.  A private Git server is not a
-# secrets manager: repository clones, object databases, logs, and future
-# mirrors all expand the blast radius of a credential committed here.
+# Live credentials are deliberately excluded AND blocked by a content-based
+# secret scanner across staged blobs, tracked files, and every pending commit
+# before push.  A private Git server is not a secrets manager: repository
+# clones, object databases, logs, and future mirrors all expand the blast
+# radius of a credential committed here.
 #
 # Set NOPUSH=1 to commit without pushing.
 set -Eeuo pipefail
 umask 077
 
-readonly R="$HOME/config-repo"
+readonly R="${CONFIG_BACKUP_REPO:-$HOME/config-repo}"
+readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+readonly SECRET_SCANNER="${CONFIG_BACKUP_SECRET_SCANNER:-$SCRIPT_DIR/secret-scan.py}"
+readonly GIT_EMAIL="${CONFIG_BACKUP_GIT_EMAIL:-config-backup@localhost}"
+readonly GIT_NAME="${CONFIG_BACKUP_GIT_NAME:-config backup}"
 readonly -a EX=(
     --exclude='.git'
     --include='.env.example'
@@ -17,6 +23,12 @@ readonly -a EX=(
     --include='.env.template'
     --exclude='.env'
     --exclude='.env.*'
+    --exclude='*.key'
+    --exclude='*.pem'
+    --exclude='*.p12'
+    --exclude='*.age'
+    --exclude='id_rsa*'
+    --exclude='id_ed25519*'
     --exclude='*.safetensors'
     --exclude='*.bin'
     --exclude='*.gguf'
@@ -49,6 +61,8 @@ trap on_error ERR
 
 command -v rsync >/dev/null 2>&1 || die "rsync is required"
 command -v git >/dev/null 2>&1 || die "git is required"
+command -v python3 >/dev/null 2>&1 || die "python3 is required for content secret scanning"
+[[ -r "$SECRET_SCANNER" ]] || die "content secret scanner is missing: $SECRET_SCANNER"
 [[ -d "$R/.git" ]] || die "$R is not an initialized Git repository"
 
 validate_origin() {
@@ -122,6 +136,19 @@ assert_no_tracked_live_env() {
     done < <(git -C "$R" ls-files -z)
 }
 
+scan_staged_and_tracked_secrets() {
+    if ! python3 "$SECRET_SCANNER" --staged "$R" --tracked "$R"; then
+        git -C "$R" reset -q || true
+        die "content secret-scan blocked staged/tracked files; refusing to commit"
+    fi
+}
+
+scan_pending_commits_for_secrets() {
+    if ! python3 "$SECRET_SCANNER" --pending-commits "$R" --remote origin --branch main; then
+        die "content secret-scan blocked pending commit(s); refusing to push"
+    fi
+}
+
 validate_origin
 
 # Existing object files in this backup repo previously had group-readable
@@ -172,6 +199,7 @@ assert_no_live_env_on_disk
 
 git -C "$R" add -A
 assert_no_tracked_live_env
+scan_staged_and_tracked_secrets
 git -C "$R" diff --cached --check
 
 committed=0
@@ -179,8 +207,8 @@ if git -C "$R" diff --cached --quiet; then
     echo "[config-backup] no config changes"
 else
     git -C "$R" \
-        -c user.email='alfred@batcloud.local' \
-        -c user.name='bat-studio config backup' \
+        -c user.email="$GIT_EMAIL" \
+        -c user.name="$GIT_NAME" \
         commit -q -m "config snapshot $(date '+%F %T %Z')"
     committed=1
 fi
@@ -193,6 +221,10 @@ if [[ ${NOPUSH:-0} == 1 ]]; then
     fi
     exit 0
 fi
+
+# Inspect every pending commit before push so prior unpushed commits cannot
+# bypass content validation either.
+scan_pending_commits_for_secrets
 
 # Do this even when there was no new commit: a prior failed push must be
 # retried, not converted into a false-success heartbeat on the next run.

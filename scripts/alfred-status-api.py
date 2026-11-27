@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""alfred-status-api: read-only HTTP API on bat-studio for Alfred (Modal sandbox).
+"""alfred-status-api: read-only HTTP API on the local host for Alfred (Modal sandbox).
 
-Exposes the bat-studio-local CLIs as JSON-over-HTTPS endpoints. Tailscale
+Exposes host-local CLIs as JSON-over-HTTPS endpoints. Tailscale
 Funnel then makes this reachable from Alfred's public-internet container.
 
 Bind to localhost only; Funnel forwards to it. Bearer-token auth via

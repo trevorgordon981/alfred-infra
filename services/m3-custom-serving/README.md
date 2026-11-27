@@ -55,7 +55,6 @@ python3.12 -m venv .venv
 pip install -r requirements-apple-silicon.txt
 
 M3_MODEL_DIR=~/models/MiniMax-M3-6bit-v1-hotpath-abl \
-M3_ARTIFACT_MANIFEST=~/.local/share/m3-serving/production-artifact.json \
 M3_PORT=8082 \
 M3_APC=1 \
 M3_APC_BLOCKS=4096 \
@@ -80,7 +79,7 @@ Important environment controls:
 | Variable | Default | Purpose |
 |---|---:|---|
 | `M3_MODEL_DIR` | `~/models/MiniMax-M3-8bit` | Model directory |
-| `M3_ARTIFACT_MANIFEST` | none; required | Canonical receipt binding the exact model artifact |
+| `M3_ARTIFACT_MANIFEST` | none; required | Canonical artifact/reference receipt that must bind `M3_MODEL_DIR` |
 | `M3_PORT` | `8085` | Loopback port |
 | `M3_MAX_BODY_BYTES` | `20971520` | Request-body cap |
 | `M3_MAX_IMG_BYTES` | `12582912` | Decoded image cap |
@@ -88,7 +87,6 @@ Important environment controls:
 | `M3_MAX_PENDING` | `8` | Ordinary/default queued-request ceiling |
 | `M3_PRIORITY0_RESERVED` | `2` | Additional hard-bounded slots reserved for authenticated priority-0 work |
 | `M3_PRIORITY_TOKEN_FILE` | unset | Owner-only priority credential |
-| `M3_ARTIFACT_MANIFEST` | unset | Canonical artifact/reference receipt that must bind `M3_MODEL_DIR` |
 | `M3_RUNTIME_RECEIPT_DIR` | unset | Owner-only directory for unique create-only runtime receipts (required with a manifest) |
 | `M3_RUNTIME_RECEIPT` | unset | Optional explicit fresh receipt path for one-shot launches |
 | `M3_MACHINE_RESOURCE_LOCK` | `~/.local/state/alfred-machine-resource.lock` | Shared train/build/eval/serve lease |

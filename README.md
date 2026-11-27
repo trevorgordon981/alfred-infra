@@ -1,36 +1,98 @@
 # alfred-infra
 
-AI-infrastructure hardening kit for multi-machine local-LLM clusters: system and
-GPU monitoring (node_exporter, DCGM, Prometheus), a ready-to-import Grafana
-dashboard, cold backups across nodes, network-binding audits, and a context-
-window benchmark for the Mac Studio inference box.
+AI-infrastructure hardening kit and serving stack for multi-machine local-LLM
+clusters: a custom Apple Silicon M3 serving engine (`services/m3-custom-serving/`),
+an authenticated loopback-to-LAN proxy (`services/m3-lan-proxy/`), system and GPU
+monitoring (`node_exporter`, DCGM, Prometheus, and a ready-to-import Grafana
+dashboard), versioned cold and `age`-encrypted k3s backups with restore drills,
+and network-binding audits.
 
 It assumes a common small-cluster topology:
 
-- **Mac Studio** (Apple Silicon) — serving mlx-vlm / proxy stack, Prometheus +
-  Grafana.
-- **Spark A** (NVIDIA GPU box, e.g. DGX Spark) — RAG workload.
-- **Spark B** (NVIDIA GPU box, e.g. DGX Spark) — voice pipeline.
-- Nodes reach each other over **Tailscale** (100.x IPs).
+- **Mac Studio** (Apple Silicon): runs `m3-custom-serving` (loopback-only MLX
+  inference), `m3-lan-proxy` (bearer-authenticated LAN front door), Prometheus,
+  Grafana, and `node_exporter`.
+- **Spark A** (NVIDIA GPU box, e.g. DGX Spark): RAG workload, `node_exporter`,
+  and DCGM exporter.
+- **Spark B** (NVIDIA GPU box, e.g. DGX Spark): voice pipeline, `node_exporter`,
+  and DCGM exporter.
+- Nodes reach each other over **Tailscale** (`100.x` IPs).
 
 Adapt the role labels (`rag`, `voice`) to whatever workloads your GPU nodes run.
 
-## Dashboard
+## Architecture
 
-![Grafana dashboard: CPU, memory, disk, network, and GPU temperature, utilisation, memory, and power across the Mac Studio and both Spark nodes](docs/img/grafana-dashboard.png)
+```mermaid
+flowchart TB
+  subgraph Studio["Mac Studio (Apple Silicon)"]
+    Proxy["m3-lan-proxy\n(Bearer auth, redacted /health, chunked reframing)"]
+    Serve["m3-custom-serving\n(127.0.0.1 MLX batch worker, receipt-gated readiness)"]
+    Obs["Prometheus + Grafana + node_exporter"]
+    Proxy -->|"127.0.0.1 loopback only"| Serve
+  end
 
-<!-- TODO(trevor): save the screenshot to docs/img/grafana-dashboard.png
-     (exact path, lowercase, .png). Grafana -> the imported
-     "alfred-infrastructure" dashboard -> set the range to 24h so the GPU and
-     network panels have a visible trend -> Share -> Export -> Save as image,
-     or just a full-window screenshot. Crop to the panel grid, drop the browser
-     chrome, and keep it under about 1600px wide. Until the file exists this
-     renders as broken alt text. -->
+  subgraph SparkA["Spark A (RAG)"]
+    RAG["RAG server"]
+    ExpA["node_exporter + dcgm-exporter"]
+  end
+
+  subgraph SparkB["Spark B (Voice)"]
+    Voice["Voice server"]
+    ExpB["node_exporter + dcgm-exporter"]
+  end
+
+  LAN["Trusted LAN / Tailscale Clients"] -->|"Bearer token"| Proxy
+  Obs -->|"Tailscale 100.x scrape"| ExpA
+  Obs -->|"Tailscale 100.x scrape"| ExpB
+```
+
+## Serving Services
+
+### [`services/m3-custom-serving/`](services/m3-custom-serving/README.md)
+
+Dependency-light, loopback-only (`127.0.0.1`) OpenAI-compatible HTTP serving
+engine (`m3_serve_batched.py`, `m3_batch_core.py`, `machine_resource_lease.py`)
+for MiniMax M3 on Apple Silicon / MLX:
+
+- **Bounded priority batching & prefix caching:** Single serialized model worker
+  with bounded queue (`M3_MAX_PENDING`), reserved priority-0 slots gated by an
+  owner-only token file, batching for short compatible requests, and optional
+  keyed automatic prefix caching (`M3_APC=1`).
+- **Fail-closed startup, receipts & warmups:** Requires a canonical
+  `M3_ARTIFACT_MANIFEST` bound to `M3_MODEL_DIR`, verifies package and
+  batch-core digests before import and after load, enforces plain,
+  constrained-JSON, native tool-call, and streaming warmup smokes before
+  publishing `ready:true`, and writes a durable create-only runtime receipt.
+- **Hardened request surface & resource lease:** Strict body/image/token caps
+  (20 MiB body, 12 MiB image), fail-closed JSON-schema decoding, confined
+  opt-in `save_to`, generic redacted client errors, and a shared owner-token
+  machine resource lease across training, build, evaluation, and serving.
+- **Offline CI verification (no MLX required):**
+  `cd services/m3-custom-serving && python3 -m unittest -v tests/test_m3_serve_batched_security.py`
+
+### [`services/m3-lan-proxy/`](services/m3-lan-proxy/README.md)
+
+Authenticated HTTP proxy (`m3_lan_proxy.py`) that exposes a loopback-only
+OpenAI-compatible model server to a trusted LAN without leaking local runtime
+metadata:
+
+- **Loopback enforcement & bearer auth:** Rejects non-loopback or credentialed
+  upstreams; requires an owner-only file-backed bearer token on
+  `POST /v1/chat/completions` (legacy `POST /` is intentionally unsupported).
+- **Redacted health & fail-closed framing:** Limits unauthenticated discovery to
+  `GET /`, `GET /health`, and `GET /v1/models` with health reduced to `ready`
+  and `model`; enforces body caps, methods, paths, and bounded timeouts; strips
+  caller auth, priority, and hop-by-hop headers; and safely reframes streamed
+  chunked responses.
+- **Offline CI verification:**
+  `python3 -m unittest discover -s services/m3-lan-proxy/tests -p 'test_*.py'`
 
 ## Files
 
-| File | Purpose |
+| File / Directory | Purpose |
 |------|---------|
+| `services/m3-custom-serving/` | Custom loopback-only Apple Silicon / MLX serving engine for MiniMax M3 with priority batching, receipt-verified readiness, fail-closed structured decoding, and offline security tests. See [README](services/m3-custom-serving/README.md). |
+| `services/m3-lan-proxy/` | Bearer-authenticated loopback-to-LAN HTTP proxy with redacted health responses, header sanitization, fail-closed framing, and offline tests. See [README](services/m3-lan-proxy/README.md). |
 | `alfred-backup.sh` | Versioned cold backup. Creates immutable, SHA-256-verified snapshot generations (`snapshots/<TS>/` + atomic `latest` symlink) across both GPU nodes so source deletions never erase prior recoverable generations. |
 | `scripts/config-backup.sh` | Fail-closed, secret-filtered configuration snapshot to a credential-free SSH/verified-HTTPS remote, enforced by `scripts/secret-scan.py` on staged blobs, tracked files, and pending commits (rejecting symlinks, unreadable Git objects, and unsupported binary blobs; defense-in-depth over supported formats rather than a formal guarantee against arbitrary unlabelled inline credentials). |
 | `scripts/secret-scan.py` | Dependency-free, fail-closed content-based secret scanner supporting UTF-8/UTF-16/UTF-32 text, JSON, and XML/binary plists; detects private keys, provider tokens, credentialed URLs, and structured secrets, while rejecting unreadable files/Git blobs, broken symlinks, and unsupported binary blobs (with optional `--reject-symlinks`). |
@@ -44,23 +106,7 @@ Adapt the role labels (`rag`, `voice`) to whatever workloads your GPU nodes run.
 | `setup-monitoring.sh` | Installs `node_exporter` (checksum-verified) + DCGM GPU exporter (digest-pinned) bound strictly to private/Tailscale IPs with verified socket-scope postconditions. |
 | `check-bindings.sh` | Audits which services (including `:9100`/`:9400` exporters) are on 0.0.0.0 vs Tailscale-only. Shows fix commands. |
 | `prometheus-scrape-config.yml` | Snippet to add to your `prometheus.yml` for new scrape targets. |
-| `alfred-infrastructure-dashboard.json` | Grafana dashboard: CPU, memory, disk, network, GPU temp/util/memory/power, uptime, status. |
-| `context-bench.py` | Context-window benchmark for mlx-vlm (TTFT, throughput, page-out pressure across 4K–128K). |
-| `context-bench-results.json` | Sample benchmark output for reference. The TTFT and pageout columns are real; see the caveat below before citing `avg_tps`. |
-
-### Caveat on `context-bench-results.json`
-
-The `avg_tps` figures in that file are a measurement artifact, not throughput.
-`avg_total_s` minus `avg_ttft_s` is 0.02s on every row, which means the serving
-endpoint returned each completion in a single buffered frame rather than
-streaming it. `tokens_per_sec` is `output_tokens / (end - first_token)`, so a
-near-zero denominator produced rates around 11,000 tok/s, which no Mac Studio
-achieves. The TTFT ramp (18.6s at 4K to 170.9s at 96K) and the pageout counts
-are measured correctly and are the useful part of the file.
-
-context-bench now refuses to report a rate in this situation instead of printing
-one. Re-run the sweep against a streaming endpoint to get real throughput
-numbers.
+| `alfred-infrastructure-dashboard.json` | Ready-to-import Grafana dashboard covering CPU, memory, disk, network, GPU temperature/utilization/memory/power, uptime, and node status across Mac Studio and both Spark nodes. |
 
 ## Configure before use
 
@@ -93,37 +139,17 @@ The Grafana dashboard expects Prometheus series labelled
 change those labels in the scrape config, update the dashboard queries to
 match.
 
-## Architecture
-
-```
-                    ┌──────────────────────────┐
-                    │  Mac Studio (inference)  │
-                    │  - mlx-vlm / proxy       │
-                    │  - Prometheus + Grafana  │
-                    │  - node_exporter         │
-                    └────────────┬─────────────┘
-                                 │ Tailscale
-                    ┌────────────┴─────────────┐
-                    │                          │
-          ┌─────────▼─────────┐    ┌───────────▼─────────┐
-          │ Spark A (RAG)     │    │ Spark B (Voice)     │
-          │ - node_exporter   │    │ - node_exporter     │
-          │ - dcgm-exporter   │    │ - dcgm-exporter     │
-          │ - RAG server      │    │ - Voice server      │
-          └───────────────────┘    └─────────────────────┘
-```
-
 ## Deployment order
 
-1. **Audit bindings first** — `./check-bindings.sh` (read-only, safe to run
+1. **Audit bindings first:** `./check-bindings.sh` (read-only, safe to run
    now). Fix any service listening on `0.0.0.0` before going further.
-2. **Install exporters** — `./setup-monitoring.sh` (installs node_exporter +
+2. **Install exporters:** `./setup-monitoring.sh` (installs node_exporter +
    DCGM on each machine over SSH).
-3. **Add Prometheus targets** — paste `prometheus-scrape-config.yml` into your
+3. **Add Prometheus targets:** paste `prometheus-scrape-config.yml` into your
    `prometheus.yml`, replace `<SPARK_A_IP>`/`<SPARK_B_IP>`, restart Prometheus.
-4. **Import Grafana dashboard** — Grafana → Dashboards → Import → Upload
+4. **Import Grafana dashboard:** Grafana -> Dashboards -> Import -> Upload
    `alfred-infrastructure-dashboard.json`.
-5. **Set up versioned backups** — `chmod +x alfred-backup.sh`, test with
+5. **Set up versioned backups:** `chmod +x alfred-backup.sh`, test with
    `./alfred-backup.sh --dry-run`, then cron:
    ```
    # On Mac Studio crontab (retains 7 immutable SHA-256-verified generations by default):
@@ -133,9 +159,20 @@ match.
    with `SHA256SUMS` and `MANIFEST.txt`, advancing `latest` only after verification.
    To restore a file deleted after an earlier backup, copy it from an earlier
    `snapshots/<TIMESTAMP>/` generation after verifying `SHA256SUMS`.
-6. **Benchmark your context window** — `python3 context-bench.py` (from the
-   Mac Studio, pointed at your mlx-vlm proxy) to find the largest context
-   that runs without swap pressure.
+6. **Benchmark your context window:** run the standalone
+   [trevorgordon981/context-bench](https://github.com/trevorgordon981/context-bench)
+   tool against your streaming serving endpoint to measure TTFT, decode TPS, and
+   swap pressure across context lengths.
+
+## Running Tests
+
+All security, backup, proxy, and custom-serving contract tests run offline:
+
+```bash
+python3 -m unittest discover -s tests -p 'test_*.py' -v
+python3 -m unittest discover -s services/m3-lan-proxy/tests -p 'test_*.py' -v
+(cd services/m3-custom-serving && python3 -m unittest -v tests/test_m3_serve_batched_security.py)
+```
 
 ## Notes
 

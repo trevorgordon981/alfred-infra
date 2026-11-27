@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Isolated end-to-end regression tests for INF-1 through INF-6 hardening.
+"""Isolated end-to-end regression tests for INF-1 through INF-7 hardening.
 
 Covers:
   - INF-1: SQLite fail-closed backup (missing source, 0-byte source, zero-table
@@ -17,6 +17,10 @@ Covers:
   - INF-6: Staged remote verification + complete-generation unit retention in
            scripts/k3s-backup.sh so failed manifest transfers and orphan/corrupt
            artifacts never consume retention slots or evict restorable backups.
+  - INF-7: Exclusive writer locking + active-staging lease protection (local and
+           NAS) in scripts/k3s-backup.sh so overlapping backup runs serialize or
+           fail closed cleanly and never reap another live run's .staging.* dir,
+           while genuinely stale/expired .staging.* dirs are still reaped.
 """
 
 from __future__ import annotations
@@ -29,6 +33,7 @@ import sqlite3
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -312,7 +317,13 @@ class K3sBackupAndIsolatedRestoreTests(unittest.TestCase):
             "log_file": log_file,
         }
 
-    def _run_k3s_backup(self, h: dict, db_path: Path, ts: str) -> subprocess.CompletedProcess[str]:
+    def _build_k3s_env(
+        self,
+        h: dict,
+        db_path: Path,
+        ts: str,
+        extra_env: dict[str, str] | None = None,
+    ) -> dict[str, str]:
         env = os.environ.copy()
         env.update(
             {
@@ -333,6 +344,18 @@ class K3sBackupAndIsolatedRestoreTests(unittest.TestCase):
                 "SSH_BIN": str(h["shims"] / "ssh"),
             }
         )
+        if extra_env:
+            env.update(extra_env)
+        return env
+
+    def _run_k3s_backup(
+        self,
+        h: dict,
+        db_path: Path,
+        ts: str,
+        extra_env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        env = self._build_k3s_env(h, db_path, ts, extra_env=extra_env)
         return subprocess.run(
             ["bash", str(K3S_BACKUP)],
             env=env,
@@ -636,7 +659,11 @@ class K3sBackupAndIsolatedRestoreTests(unittest.TestCase):
 
                 stale_stage = base_dir / ".staging.20261126T024500Z.aborted"
                 stale_stage.mkdir(mode=0o700)
-                (stale_stage / "partial.tmp").write_text("leftover\n", encoding="utf-8")
+                stale_part = stale_stage / "partial.tmp"
+                stale_part.write_text("leftover\n", encoding="utf-8")
+                old_ts = time.time() - 7200
+                os.utime(stale_part, (old_ts, old_ts))
+                os.utime(stale_stage, (old_ts, old_ts))
 
             db3 = root / "state3.db"
             _create_k3s_db(db3, with_kine=True, rows=6)
@@ -649,6 +676,367 @@ class K3sBackupAndIsolatedRestoreTests(unittest.TestCase):
                 self.assertEqual(list(base_dir.glob(".staging.*")), [], f"{label} stale staging dir not cleaned")
                 self._restore_and_assert(base_dir, ts1, h["identity"], root / f"restore-{label}-1", 2)
                 self._restore_and_assert(base_dir, ts3, h["identity"], root / f"restore-{label}-3", 6)
+
+    def _install_pause_on_db_rsync(
+        self,
+        rsync_shim: Path,
+        orig_rsync: str,
+        target_ts: str,
+        paused_marker: Path,
+        release_gate: Path,
+    ) -> None:
+        """Wrap rsync shim to pause Run A right after transferring target_ts's encrypted DB."""
+        body = orig_rsync.removeprefix("#!/usr/bin/env bash\nset -euo pipefail\n")
+        # Run real rsync first, then pause if this invocation copied target_ts's state.db.age.
+        script = (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "should_pause=0\n"
+            "for arg in \"$@\"; do\n"
+            f"  if [[ \"$arg\" == *\"k3s-state.db.{target_ts}.age\"* ]]; then\n"
+            "    should_pause=1\n"
+            "  fi\n"
+            "done\n"
+            + body.replace("exec ", "")
+            + "if (( should_pause )); then\n"
+            + f"  printf 'paused\\n' > \"{paused_marker}\"\n"
+            + f"  while [[ ! -f \"{release_gate}\" ]]; do sleep 0.05; done\n"
+            + "fi\n"
+        )
+        _make_executable(rsync_shim, script)
+
+    def test_overlapping_backup_same_dest_fails_closed_and_preserves_active_stage_inf7(self):
+        """INF-7 regression (same destination): overlapping Run B fails closed on the
+        exclusive writer lock without touching Run A's in-flight remote staging dir."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            h = self._build_k3s_harness(root)
+
+            ts1 = "20261126T010000Z"
+            ts_a = "20261126T020000Z"
+            ts_b = "20261126T020500Z"
+
+            db1 = root / "state1.db"
+            _create_k3s_db(db1, with_kine=True, rows=2)
+            r1 = self._run_k3s_backup(h, db1, ts1)
+            self.assertEqual(r1.returncode, 0, h["log_file"].read_text(encoding="utf-8"))
+
+            rsync_shim = h["shims"] / "rsync"
+            orig_rsync = rsync_shim.read_text(encoding="utf-8")
+            paused_marker = root / "run-a.paused"
+            release_gate = root / "run-a.release"
+            self._install_pause_on_db_rsync(rsync_shim, orig_rsync, ts_a, paused_marker, release_gate)
+
+            db_a = root / "stateA.db"
+            _create_k3s_db(db_a, with_kine=True, rows=5)
+            env_a = self._build_k3s_env(h, db_a, ts_a)
+            proc_a = subprocess.Popen(
+                ["bash", str(K3S_BACKUP)],
+                env=env_a,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 15.0
+                while not paused_marker.exists() and time.monotonic() < deadline:
+                    if proc_a.poll() is not None:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(paused_marker.exists(), f"Run A did not reach pause gate; log={h['log_file'].read_text(encoding='utf-8')}")
+
+                # Verify Run A holds the local writer lock and has an active remote stage with lease.
+                self.assertTrue((h["dest"] / ".k3s-backup.lock" / "owner").is_file())
+                active_stages = list(h["nas_dest"].glob(f".staging.{ts_a}.*"))
+                self.assertEqual(len(active_stages), 1)
+                self.assertTrue((active_stages[0] / ".active_stage").is_file())
+                self.assertTrue((active_stages[0] / f"k3s-state.db.{ts_a}.age").is_file())
+
+                # Launch overlapping Run B against the SAME local + NAS destination.
+                db_b = root / "stateB.db"
+                _create_k3s_db(db_b, with_kine=True, rows=8)
+                res_b = self._run_k3s_backup(h, db_b, ts_b)
+                self.assertEqual(res_b.returncode, 75, f"expected lock contention exit 75, got {res_b.returncode}: {res_b.stderr}")
+                self.assertIn("local writer lock", res_b.stderr)
+
+                # Run A's active remote stage and lock must still be completely intact!
+                self.assertTrue(active_stages[0].is_dir(), "Run B must never delete Run A's active staging dir")
+                self.assertTrue((active_stages[0] / f"k3s-state.db.{ts_a}.age").is_file())
+                self.assertTrue((h["dest"] / ".k3s-backup.lock" / "owner").is_file())
+
+                # Resume Run A and confirm it completes and publishes cleanly.
+                release_gate.write_text("go\n", encoding="utf-8")
+                out_a, err_a = proc_a.communicate(timeout=20)
+                self.assertEqual(proc_a.returncode, 0, f"Run A failed after resume: {err_a}\n{h['log_file'].read_text(encoding='utf-8')}")
+            finally:
+                release_gate.write_text("go\n", encoding="utf-8")
+                if proc_a.poll() is None:
+                    proc_a.terminate()
+                    proc_a.wait(timeout=10)
+
+            self.assertFalse((h["dest"] / ".k3s-backup.lock").exists())
+            self.assertEqual(list(h["nas_dest"].glob(".staging.*")), [])
+            self._restore_and_assert(h["nas_dest"], ts1, h["identity"], root / "restore-1", 2)
+            self._restore_and_assert(h["nas_dest"], ts_a, h["identity"], root / "restore-a", 5)
+
+    def test_uncoordinated_concurrent_nas_writer_preserves_active_stage_and_reaps_expired_stage_inf7(self):
+        """INF-7 regression (cross-host / separate local dests sharing the same NAS):
+        when Run A pauses after DB upload to remote staging and Run B finishes and prunes
+        the same NAS destination, Run B must preserve Run A's active staging directory,
+        reap only truly expired stale stages, and allow Run A to resume and publish cleanly."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            h = self._build_k3s_harness(root)
+
+            ts1 = "20261126T010000Z"
+            ts_a = "20261126T020000Z"
+            ts_b = "20261126T020500Z"
+
+            dest_a = root / "local-a"
+            dest_b = root / "local-b"
+            log_a = root / "k3s-a.log"
+            log_b = root / "k3s-b.log"
+
+            # Seed initial complete generation #1 on NAS.
+            db1 = root / "state1.db"
+            _create_k3s_db(db1, with_kine=True, rows=3)
+            r1 = self._run_k3s_backup(
+                h,
+                db1,
+                ts1,
+                extra_env={"K3S_BACKUP_DEST": str(dest_a), "K3S_BACKUP_LOG": str(log_a), "K3S_BACKUP_KEEP_NAS": "3"},
+            )
+            self.assertEqual(r1.returncode, 0, log_a.read_text(encoding="utf-8"))
+
+            # Plant a truly stale/expired remote staging dir (2 hours old, dead PID) on NAS.
+            expired_stage = h["nas_dest"] / ".staging.20261125T230000Z.expired"
+            expired_stage.mkdir(mode=0o700)
+            old_epoch = int(time.time()) - 7200
+            expired_lease = expired_stage / ".active_stage"
+            expired_lease.write_text(
+                f"ts=20261125T230000Z\npid=999999\nowner_host=other-host\nstage_host=other-host\n"
+                f"created_epoch={old_epoch}\nupdated_epoch={old_epoch}\n",
+                encoding="utf-8",
+            )
+            expired_part = expired_stage / "partial.age"
+            expired_part.write_text("stale-partial\n", encoding="utf-8")
+            for p in (expired_lease, expired_part, expired_stage):
+                os.utime(p, (old_epoch, old_epoch))
+
+            # Pause Run A right after its encrypted DB reaches NAS staging.
+            rsync_shim = h["shims"] / "rsync"
+            orig_rsync = rsync_shim.read_text(encoding="utf-8")
+            paused_marker = root / "run-a.paused"
+            release_gate = root / "run-a.release"
+            self._install_pause_on_db_rsync(rsync_shim, orig_rsync, ts_a, paused_marker, release_gate)
+
+            db_a = root / "stateA.db"
+            _create_k3s_db(db_a, with_kine=True, rows=5)
+            env_a = self._build_k3s_env(
+                h,
+                db_a,
+                ts_a,
+                extra_env={"K3S_BACKUP_DEST": str(dest_a), "K3S_BACKUP_LOG": str(log_a), "K3S_BACKUP_KEEP_NAS": "3"},
+            )
+            proc_a = subprocess.Popen(
+                ["bash", str(K3S_BACKUP)],
+                env=env_a,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 15.0
+                while not paused_marker.exists() and time.monotonic() < deadline:
+                    if proc_a.poll() is not None:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(paused_marker.exists(), f"Run A did not pause; log={log_a.read_text(encoding='utf-8')}")
+
+                active_stages = list(h["nas_dest"].glob(f".staging.{ts_a}.*"))
+                self.assertEqual(len(active_stages), 1)
+                run_a_stage = active_stages[0]
+                self.assertTrue((run_a_stage / f"k3s-state.db.{ts_a}.age").is_file())
+                self.assertTrue((run_a_stage / ".active_stage").is_file())
+
+                # Run B completes end-to-end against the SAME NAS destination from a separate local dest.
+                db_b = root / "stateB.db"
+                _create_k3s_db(db_b, with_kine=True, rows=7)
+                res_b = self._run_k3s_backup(
+                    h,
+                    db_b,
+                    ts_b,
+                    extra_env={"K3S_BACKUP_DEST": str(dest_b), "K3S_BACKUP_LOG": str(log_b), "K3S_BACKUP_KEEP_NAS": "3"},
+                )
+                self.assertEqual(res_b.returncode, 0, f"Run B failed: {res_b.stderr}\n{log_b.read_text(encoding='utf-8')}")
+
+                # Before Run A resumes: expired stage MUST be reaped, Run A's active stage MUST survive untouched!
+                self.assertFalse(expired_stage.exists(), "expired stale staging dir must be reaped")
+                self.assertTrue(run_a_stage.is_dir(), "Run B must NEVER delete Run A's active remote staging dir")
+                self.assertTrue((run_a_stage / f"k3s-state.db.{ts_a}.age").is_file())
+                self.assertTrue((run_a_stage / ".active_stage").is_file())
+
+                # Resume Run A and verify it promotes and succeeds cleanly too!
+                release_gate.write_text("go\n", encoding="utf-8")
+                out_a, err_a = proc_a.communicate(timeout=20)
+                self.assertEqual(proc_a.returncode, 0, f"Run A failed after resume: {err_a}\n{log_a.read_text(encoding='utf-8')}")
+            finally:
+                release_gate.write_text("go\n", encoding="utf-8")
+                if proc_a.poll() is None:
+                    proc_a.terminate()
+                    proc_a.wait(timeout=10)
+
+            self.assertEqual(list(h["nas_dest"].glob(".staging.*")), [])
+            self.assertFalse((h["nas_dest"] / ".k3s-backup.lock").exists())
+            # All 3 generations (ts1, ts_b, ts_a) must be complete and independently restorable!
+            self._restore_and_assert(h["nas_dest"], ts1, h["identity"], root / "restore-1", 3)
+            self._restore_and_assert(h["nas_dest"], ts_b, h["identity"], root / "restore-b", 7)
+            self._restore_and_assert(h["nas_dest"], ts_a, h["identity"], root / "restore-a", 5)
+
+    def test_active_stage_grace_window_stale_lock_reclaim_and_serialized_wait_inf7(self):
+        """INF-7 edge cases:
+        1) Fresh remote-owned .staging.* (foreign host, non-local PID) is protected within
+           K3S_STALE_STAGE_MAX_AGE_SECS and reaped once past it;
+        2) Dead-PID local .k3s-backup.lock is automatically reclaimed;
+        3) K3S_BACKUP_LOCK_WAIT_SECS serializes two overlapping local runs cleanly."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            h = self._build_k3s_harness(root)
+
+            # Seed initial generation.
+            ts1 = "20261126T010000Z"
+            db1 = root / "state1.db"
+            _create_k3s_db(db1, with_kine=True, rows=2)
+            r1 = self._run_k3s_backup(h, db1, ts1)
+            self.assertEqual(r1.returncode, 0, h["log_file"].read_text(encoding="utf-8"))
+
+            # 1. Plant a fresh foreign-host stage and an expired foreign-host stage in both local and NAS.
+            now_ep = int(time.time())
+            old_ep = now_ep - 7200
+            fresh_stages = []
+            old_stages = []
+            for base_dir in (h["dest"], h["nas_dest"]):
+                fresh = base_dir / ".staging.20261126T015500Z.foreignfresh"
+                fresh.mkdir(mode=0o700)
+                (fresh / ".active_stage").write_text(
+                    f"ts=20261126T015500Z\npid=999999\nowner_host=peer-node\nstage_host=nas-node\n"
+                    f"created_epoch={now_ep}\nupdated_epoch={now_ep}\n",
+                    encoding="utf-8",
+                )
+                fresh_stages.append(fresh)
+
+                expired = base_dir / ".staging.20261125T200000Z.foreignold"
+                expired.mkdir(mode=0o700)
+                exp_lease = expired / ".active_stage"
+                exp_lease.write_text(
+                    f"ts=20261125T200000Z\npid=999999\nowner_host=peer-node\nstage_host=nas-node\n"
+                    f"created_epoch={old_ep}\nupdated_epoch={old_ep}\n",
+                    encoding="utf-8",
+                )
+                os.utime(exp_lease, (old_ep, old_ep))
+                os.utime(expired, (old_ep, old_ep))
+                old_stages.append(expired)
+
+            # 2. Plant a crashed same-host lock with a guaranteed-dead PID.
+            dead_proc = subprocess.Popen(["python3", "-c", "pass"])
+            dead_pid = dead_proc.pid
+            dead_proc.wait(timeout=5)
+            local_host = subprocess.run(["hostname"], capture_output=True, text=True, check=True).stdout.strip()
+            stale_lock = h["dest"] / ".k3s-backup.lock"
+            stale_lock.mkdir(mode=0o700)
+            (stale_lock / "owner").write_text(
+                f"token=crashed.1\nts=20261126T013000Z\npid={dead_pid}\n"
+                f"owner_host={local_host}\nlock_host={local_host}\ncreated_epoch={now_ep}\n",
+                encoding="utf-8",
+            )
+
+            ts2 = "20261126T020000Z"
+            db2 = root / "state2.db"
+            _create_k3s_db(db2, with_kine=True, rows=4)
+            r2 = self._run_k3s_backup(h, db2, ts2, extra_env={"K3S_STALE_STAGE_MAX_AGE_SECS": "3600"})
+            self.assertEqual(r2.returncode, 0, f"dead-PID lock reclaim failed: {r2.stderr}\n{h['log_file'].read_text(encoding='utf-8')}")
+            self.assertFalse(stale_lock.exists())
+
+            # Fresh foreign stages MUST survive; expired foreign stages MUST be reaped.
+            for fresh in fresh_stages:
+                self.assertTrue(fresh.is_dir(), f"fresh stage {fresh} must be preserved within grace window")
+            for expired in old_stages:
+                self.assertFalse(expired.exists(), f"expired stage {expired} must be reaped")
+
+            # Once aged past K3S_STALE_STAGE_MAX_AGE_SECS=2, the foreign stage IS reaped.
+            aged_ep = int(time.time()) - 10
+            for fresh in fresh_stages:
+                lease = fresh / ".active_stage"
+                lease.write_text(
+                    f"ts=20261126T015500Z\npid=999999\nowner_host=peer-node\nstage_host=nas-node\n"
+                    f"created_epoch={aged_ep}\nupdated_epoch={aged_ep}\n",
+                    encoding="utf-8",
+                )
+                os.utime(lease, (aged_ep, aged_ep))
+                os.utime(fresh, (aged_ep, aged_ep))
+
+            ts3 = "20261126T030000Z"
+            db3 = root / "state3.db"
+            _create_k3s_db(db3, with_kine=True, rows=6)
+            r3 = self._run_k3s_backup(h, db3, ts3, extra_env={"K3S_STALE_STAGE_MAX_AGE_SECS": "2"})
+            self.assertEqual(r3.returncode, 0, h["log_file"].read_text(encoding="utf-8"))
+            for fresh in fresh_stages:
+                self.assertFalse(fresh.exists(), f"aged stage {fresh} should be reaped when past max age")
+
+            # 3. Verify bounded serialization wait (K3S_BACKUP_LOCK_WAIT_SECS=15) on same dest.
+            ts_s1 = "20261126T040000Z"
+            ts_s2 = "20261126T040500Z"
+            rsync_shim = h["shims"] / "rsync"
+            orig_rsync = rsync_shim.read_text(encoding="utf-8")
+            paused_marker = root / "serial.paused"
+            release_gate = root / "serial.release"
+            self._install_pause_on_db_rsync(rsync_shim, orig_rsync, ts_s1, paused_marker, release_gate)
+
+            db_s1 = root / "stateS1.db"
+            db_s2 = root / "stateS2.db"
+            _create_k3s_db(db_s1, with_kine=True, rows=8)
+            _create_k3s_db(db_s2, with_kine=True, rows=10)
+
+            p1 = subprocess.Popen(
+                ["bash", str(K3S_BACKUP)],
+                env=self._build_k3s_env(h, db_s1, ts_s1),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            p2 = None
+            try:
+                deadline = time.monotonic() + 15.0
+                while not paused_marker.exists() and time.monotonic() < deadline:
+                    if p1.poll() is not None:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(paused_marker.exists())
+
+                p2 = subprocess.Popen(
+                    ["bash", str(K3S_BACKUP)],
+                    env=self._build_k3s_env(h, db_s2, ts_s2, extra_env={"K3S_BACKUP_LOCK_WAIT_SECS": "15"}),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                time.sleep(0.5)
+                self.assertIsNone(p2.poll(), "waiting Run B should still be waiting while Run A holds lock")
+
+                release_gate.write_text("go\n", encoding="utf-8")
+                _, err1 = p1.communicate(timeout=20)
+                _, err2 = p2.communicate(timeout=20)
+                self.assertEqual(p1.returncode, 0, err1)
+                self.assertEqual(p2.returncode, 0, err2)
+            finally:
+                release_gate.write_text("go\n", encoding="utf-8")
+                for proc in (p1, p2):
+                    if proc is not None and proc.poll() is None:
+                        proc.terminate()
+                        proc.wait(timeout=10)
+
+            self._restore_and_assert(h["nas_dest"], ts_s1, h["identity"], root / "restore-s1", 8)
+            self._restore_and_assert(h["nas_dest"], ts_s2, h["identity"], root / "restore-s2", 10)
 
 
 class VersionedBackupGenerationTests(unittest.TestCase):

@@ -19,6 +19,10 @@ Optional overrides:
 - `K3S_BACKUP_DEST` (default `~/k3s-backups`)
 - `K3S_DB_PATH` (default `/var/lib/rancher/k3s/server/db/state.db`)
 - `K3S_REQUIRED_TABLE` (default `kine`)
+- `K3S_STALE_STAGE_MAX_AGE_SECS` (default `3600` — minimum lease/mtime age before abandoned `.staging.*` directories are reaped)
+- `K3S_BACKUP_LOCK_WAIT_SECS` (default `0` — non-blocking exclusive local writer lock; set positive seconds to wait/serialize)
+- `K3S_NAS_LOCK_WAIT_SECS` (default `30` — serialization wait budget for atomic NAS promotion/pruning lock)
+- `K3S_BACKUP_LOCK_TTL_SECS` (default `3600` — lease TTL before reclaiming an abandoned cross-host lock)
 
 ## Before the first backup
 
@@ -37,10 +41,16 @@ Optional overrides:
 The backup job fails closed if `age`, the recipient file, this runbook, the
 SQLite source file, or expected SQLite schema/rows are missing. It never falls
 back to a plaintext copy and never publishes or prunes prior generations on a
-failed run. Off-box NAS uploads are staged in a private temporary directory,
-SHA-256-verified against the transferred manifest before atomic promotion, and
-pruned strictly as complete verified generation units so interrupted transfers
-or orphan artifacts never consume retention slots or evict restorable backups.
+failed run. Overlapping runs against the same destination coordinate through an
+exclusive PID/lease writer lock (`.k3s-backup.lock`) locally and on NAS
+promotion/pruning, while every active `.staging.*` directory carries a
+heartbeat lease (`.active_stage`) so concurrent or uncoordinated pruning never
+deletes an in-flight transfer and only reaps truly abandoned stale stages past
+`K3S_STALE_STAGE_MAX_AGE_SECS`. Off-box NAS uploads are staged in a private
+temporary directory, SHA-256-verified against the transferred manifest before
+atomic promotion, and pruned strictly as complete verified generation units so
+interrupted transfers or orphan artifacts never consume retention slots or
+evict restorable backups.
 
 ## Automated isolated restore drill
 

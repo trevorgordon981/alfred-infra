@@ -38,6 +38,10 @@ readonly K3S_REQUIRED_TABLE="${K3S_REQUIRED_TABLE:-kine}"
 readonly K3S_SUDO_PREFIX="${K3S_SUDO_PREFIX-sudo}"
 readonly KEEP_LOCAL="${K3S_BACKUP_KEEP_LOCAL:-7}"
 readonly KEEP_NAS="${K3S_BACKUP_KEEP_NAS:-14}"
+readonly STALE_STAGE_MAX_AGE_SECS="${K3S_STALE_STAGE_MAX_AGE_SECS:-3600}"
+readonly LOCK_TTL_SECS="${K3S_BACKUP_LOCK_TTL_SECS:-3600}"
+readonly LOCAL_LOCK_WAIT_SECS="${K3S_BACKUP_LOCK_WAIT_SECS:-0}"
+readonly NAS_LOCK_WAIT_SECS="${K3S_NAS_LOCK_WAIT_SECS:-30}"
 readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 readonly RESTORE_RUNBOOK="$SCRIPT_DIR/k3s-RESTORE.md"
 readonly RESTORE_SCRIPT="$SCRIPT_DIR/k3s-restore.sh"
@@ -59,6 +63,22 @@ if [[ ! "$KEEP_NAS" =~ ^[0-9]+$ ]] || (( KEEP_NAS < 1 )); then
     echo "ERROR: K3S_BACKUP_KEEP_NAS must be a positive integer" >&2
     exit 2
 fi
+if [[ ! "$STALE_STAGE_MAX_AGE_SECS" =~ ^[0-9]+$ ]] || (( STALE_STAGE_MAX_AGE_SECS < 1 )); then
+    echo "ERROR: K3S_STALE_STAGE_MAX_AGE_SECS must be a positive integer" >&2
+    exit 2
+fi
+if [[ ! "$LOCK_TTL_SECS" =~ ^[0-9]+$ ]] || (( LOCK_TTL_SECS < 1 )); then
+    echo "ERROR: K3S_BACKUP_LOCK_TTL_SECS must be a positive integer" >&2
+    exit 2
+fi
+if [[ ! "$LOCAL_LOCK_WAIT_SECS" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: K3S_BACKUP_LOCK_WAIT_SECS must be a non-negative integer" >&2
+    exit 2
+fi
+if [[ ! "$NAS_LOCK_WAIT_SECS" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: K3S_NAS_LOCK_WAIT_SECS must be a non-negative integer" >&2
+    exit 2
+fi
 
 sh_quote() {
     printf "'%s'" "${1//\'/\'\\\'\'}"
@@ -66,7 +86,6 @@ sh_quote() {
 
 mkdir -p "$DEST" "$(dirname -- "$LOG")"
 chmod 700 "$DEST"
-find "$DEST" -maxdepth 1 -type f -exec chmod 600 {} +
 touch "$LOG"
 chmod 600 "$LOG"
 
@@ -76,13 +95,27 @@ log() {
 
 fail=0
 STAGE_DIR=""
+LOCAL_LOCK_DIR="$DEST/.k3s-backup.lock"
+LOCAL_LOCK_HELD=0
+readonly LOCAL_HOST="$(hostname 2>/dev/null || printf 'unknown')"
+readonly RUN_PID="$$"
+readonly LOCAL_LOCK_TOKEN="${TS}.${RUN_PID}.$(date -u +%s).${RANDOM:-0}.local"
+readonly NAS_LOCK_TOKEN="${TS}.${RUN_PID}.$(date -u +%s).${RANDOM:-0}.nas"
 
 cleanup() {
     if [[ -n "$STAGE_DIR" && -d "$STAGE_DIR" ]]; then
         rm -rf -- "$STAGE_DIR"
     fi
+    if (( LOCAL_LOCK_HELD )); then
+        release_local_lock || true
+        LOCAL_LOCK_HELD=0
+    fi
+}
+on_signal() {
+    exit 143
 }
 trap cleanup EXIT
+trap on_signal INT TERM HUP
 
 require_executable() {
     [[ -x "$1" ]] || {
@@ -109,12 +142,298 @@ verify_age_envelope() {
     [[ "$hdr" == "age-encryption.org/v1" ]]
 }
 
-# Shared POSIX sh library for complete-generation manifest verification and
-# generation-unit retention pruning (used identically locally and on NAS).
+# Shared POSIX sh library for writer locking, active-staging leases,
+# complete-generation manifest verification, and generation-unit retention
+# pruning (used identically locally and on NAS).
 # Only complete, SHA-256-verified generations count toward KEEP_LOCAL/KEEP_NAS;
-# incomplete/corrupt/orphan files and stale .staging.* directories are cleaned
-# up without ever evicting a complete restorable generation.
+# incomplete/corrupt/orphan files and genuinely abandoned stale .staging.*
+# directories (past STALE_STAGE_MAX_AGE_SECS and not owned by an active local
+# process) are cleaned up without ever deleting an in-flight backup's staging
+# directory or evicting a complete restorable generation.
 readonly GENERATION_UNIT_SH_LIB=$(cat <<'EOF'
+now_epoch() {
+    date -u +%s
+}
+
+path_mtime_epoch() {
+    _mp=$1
+    if _m=$(stat -c %Y "$_mp" 2>/dev/null); then
+        case "$_m" in
+            ''|*[!0-9]*) ;;
+            *) printf '%s\n' "$_m"; return 0 ;;
+        esac
+    fi
+    if _m=$(stat -f %m "$_mp" 2>/dev/null); then
+        case "$_m" in
+            ''|*[!0-9]*) ;;
+            *) printf '%s\n' "$_m"; return 0 ;;
+        esac
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        _m=$(python3 -c 'import os,sys; print(int(os.stat(sys.argv[1]).st_mtime))' "$_mp" 2>/dev/null || true)
+        case "$_m" in
+            ''|*[!0-9]*) ;;
+            *) printf '%s\n' "$_m"; return 0 ;;
+        esac
+    fi
+    return 1
+}
+
+read_kv_field() {
+    _kv_file=$1
+    _kv_key=$2
+    [ -f "$_kv_file" ] && [ ! -L "$_kv_file" ] || return 1
+    awk -F= -v k="$_kv_key" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$_kv_file" 2>/dev/null
+}
+
+pid_is_alive() {
+    _pid=$1
+    case "$_pid" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$_pid" -gt 0 ] 2>/dev/null || return 1
+    if kill -0 "$_pid" 2>/dev/null; then
+        return 0
+    fi
+    _kerr=$(kill -0 "$_pid" 2>&1 || true)
+    case "$_kerr" in
+        *[Pp]ermission*|*[Oo]peration*) return 0 ;;
+    esac
+    return 1
+}
+
+is_same_host_pid_alive() {
+    _owner_host=$1
+    _owner_pid=$2
+    _loc_host=$3
+    _cur_host=$(hostname 2>/dev/null || printf '')
+    [ -n "$_cur_host" ] || return 1
+    [ -n "$_owner_host" ] || return 1
+    [ "$_owner_host" = "$_cur_host" ] || return 1
+    if [ -n "$_loc_host" ] && [ "$_loc_host" != "$_cur_host" ]; then
+        return 1
+    fi
+    pid_is_alive "$_owner_pid"
+}
+
+write_stage_lease() {
+    _sdir=$1
+    _ts=$2
+    _owner_host=$3
+    _owner_pid=$4
+    [ -d "$_sdir" ] && [ ! -L "$_sdir" ] || return 1
+    _now=$(now_epoch) || return 1
+    _stage_host=$(hostname 2>/dev/null || printf 'unknown')
+    _lease="$_sdir/.active_stage"
+    _cre="$_now"
+    if [ -f "$_lease" ] && [ ! -L "$_lease" ]; then
+        _prev_cre=$(read_kv_field "$_lease" "created_epoch" || true)
+        case "$_prev_cre" in
+            ''|*[!0-9]*) ;;
+            *) _cre=$_prev_cre ;;
+        esac
+    fi
+    _tmp="${_lease}.tmp.$$"
+    umask 077
+    printf 'ts=%s\npid=%s\nowner_host=%s\nstage_host=%s\ncreated_epoch=%s\nupdated_epoch=%s\n' \
+        "$_ts" "$_owner_pid" "$_owner_host" "$_stage_host" "$_cre" "$_now" >"$_tmp"
+    chmod 600 "$_tmp"
+    mv -f -- "$_tmp" "$_lease"
+}
+
+is_staging_dir_stale() {
+    _sdir=$1
+    _max_age=$2
+    [ -d "$_sdir" ] && [ ! -L "$_sdir" ] || return 1
+    _now=$(now_epoch) || return 1
+    case "$_now" in ''|*[!0-9]*) return 1 ;; esac
+    case "$_max_age" in ''|*[!0-9]*) return 1 ;; esac
+
+    _lease="$_sdir/.active_stage"
+    _newest=0
+
+    if [ -f "$_lease" ] && [ ! -L "$_lease" ]; then
+        _l_owner_host=$(read_kv_field "$_lease" "owner_host" || true)
+        _l_stage_host=$(read_kv_field "$_lease" "stage_host" || true)
+        _l_pid=$(read_kv_field "$_lease" "pid" || true)
+        if is_same_host_pid_alive "$_l_owner_host" "$_l_pid" "$_l_stage_host"; then
+            return 1
+        fi
+        _l_upd=$(read_kv_field "$_lease" "updated_epoch" || true)
+        case "$_l_upd" in
+            ''|*[!0-9]*) ;;
+            *)
+                if [ "$_l_upd" -gt "$_newest" ]; then
+                    _newest=$_l_upd
+                fi
+                ;;
+        esac
+        _l_cre=$(read_kv_field "$_lease" "created_epoch" || true)
+        case "$_l_cre" in
+            ''|*[!0-9]*) ;;
+            *)
+                if [ "$_l_cre" -gt "$_newest" ]; then
+                    _newest=$_l_cre
+                fi
+                ;;
+        esac
+        if _lm=$(path_mtime_epoch "$_lease"); then
+            if [ "$_lm" -gt "$_newest" ]; then
+                _newest=$_lm
+            fi
+        fi
+    fi
+
+    if _dm=$(path_mtime_epoch "$_sdir"); then
+        if [ "$_dm" -gt "$_newest" ]; then
+            _newest=$_dm
+        fi
+    else
+        return 1
+    fi
+
+    for _child in "$_sdir"/* "$_sdir"/.[!.]* "$_sdir"/..?*; do
+        [ -e "$_child" ] || continue
+        [ ! -L "$_child" ] || continue
+        if _cm=$(path_mtime_epoch "$_child"); then
+            if [ "$_cm" -gt "$_newest" ]; then
+                _newest=$_cm
+            fi
+        fi
+    done
+
+    if [ "$_newest" -le 0 ] || [ "$_newest" -gt "$_now" ]; then
+        return 1
+    fi
+    _age=$((_now - _newest))
+    [ "$_age" -ge "$_max_age" ]
+}
+
+is_lock_dir_stale() {
+    _ldir=$1
+    _ttl=$2
+    [ -d "$_ldir" ] && [ ! -L "$_ldir" ] || return 1
+    _now=$(now_epoch) || return 1
+    case "$_now" in ''|*[!0-9]*) return 1 ;; esac
+    case "$_ttl" in ''|*[!0-9]*) return 1 ;; esac
+
+    _owner="$_ldir/owner"
+    _cur_host=$(hostname 2>/dev/null || printf '')
+    _newest=0
+
+    if [ -f "$_owner" ] && [ ! -L "$_owner" ]; then
+        _o_host=$(read_kv_field "$_owner" "owner_host" || true)
+        _o_lhost=$(read_kv_field "$_owner" "lock_host" || true)
+        _o_pid=$(read_kv_field "$_owner" "pid" || true)
+        _o_cre=$(read_kv_field "$_owner" "created_epoch" || true)
+        if is_same_host_pid_alive "$_o_host" "$_o_pid" "$_o_lhost"; then
+            return 1
+        fi
+        if [ -n "$_cur_host" ] && [ "$_o_host" = "$_cur_host" ] && [ "$_o_lhost" = "$_cur_host" ]; then
+            case "$_o_pid" in
+                ''|*[!0-9]*) ;;
+                *)
+                    if [ "$_o_pid" -gt 0 ] 2>/dev/null && ! pid_is_alive "$_o_pid"; then
+                        return 0
+                    fi
+                    ;;
+            esac
+        fi
+        case "$_o_cre" in
+            ''|*[!0-9]*) ;;
+            *)
+                if [ "$_o_cre" -gt "$_newest" ]; then
+                    _newest=$_o_cre
+                fi
+                ;;
+        esac
+        if _om=$(path_mtime_epoch "$_owner"); then
+            if [ "$_om" -gt "$_newest" ]; then
+                _newest=$_om
+            fi
+        fi
+    fi
+
+    if _dm=$(path_mtime_epoch "$_ldir"); then
+        if [ "$_dm" -gt "$_newest" ]; then
+            _newest=$_dm
+        fi
+    else
+        return 1
+    fi
+
+    if [ "$_newest" -le 0 ] || [ "$_newest" -gt "$_now" ]; then
+        return 1
+    fi
+    _age=$((_now - _newest))
+    [ "$_age" -ge "$_ttl" ]
+}
+
+acquire_dir_lock() {
+    _ldir=$1
+    _owner_host=$2
+    _owner_pid=$3
+    _ts=$4
+    _token=$5
+    _ttl=$6
+    _wait_secs=$7
+    _waited=0
+    _reclaim_guard="${_ldir}.reclaiming"
+
+    while :; do
+        if mkdir "$_ldir" 2>/dev/null; then
+            chmod 700 "$_ldir"
+            _now=$(now_epoch) || _now=0
+            _lock_host=$(hostname 2>/dev/null || printf 'unknown')
+            _tmp="$_ldir/owner.tmp.$$"
+            umask 077
+            printf 'token=%s\nts=%s\npid=%s\nowner_host=%s\nlock_host=%s\ncreated_epoch=%s\n' \
+                "$_token" "$_ts" "$_owner_pid" "$_owner_host" "$_lock_host" "$_now" >"$_tmp"
+            chmod 600 "$_tmp"
+            mv -f -- "$_tmp" "$_ldir/owner"
+            return 0
+        fi
+
+        if [ -d "$_reclaim_guard" ] && [ ! -L "$_reclaim_guard" ]; then
+            if _rg_m=$(path_mtime_epoch "$_reclaim_guard") && _rg_now=$(now_epoch); then
+                if [ "$_rg_now" -ge "$_rg_m" ] && [ $((_rg_now - _rg_m)) -ge "$_ttl" ]; then
+                    rmdir -- "$_reclaim_guard" 2>/dev/null || true
+                fi
+            fi
+        fi
+
+        if is_lock_dir_stale "$_ldir" "$_ttl"; then
+            if mkdir "$_reclaim_guard" 2>/dev/null; then
+                if is_lock_dir_stale "$_ldir" "$_ttl"; then
+                    rm -rf -- "$_ldir"
+                fi
+                rmdir -- "$_reclaim_guard" 2>/dev/null || true
+                continue
+            fi
+        fi
+
+        if [ "$_waited" -ge "$_wait_secs" ]; then
+            _o_ts=$(read_kv_field "$_ldir/owner" "ts" || true)
+            _o_pid=$(read_kv_field "$_ldir/owner" "pid" || true)
+            _o_host=$(read_kv_field "$_ldir/owner" "owner_host" || true)
+            echo "ERROR: backup writer lock busy at $_ldir (owner_ts=${_o_ts:-unknown} owner_pid=${_o_pid:-unknown} owner_host=${_o_host:-unknown})" >&2
+            return 75
+        fi
+        sleep 1
+        _waited=$((_waited + 1))
+    done
+}
+
+release_dir_lock() {
+    _ldir=$1
+    _token=$2
+    [ -d "$_ldir" ] && [ ! -L "$_ldir" ] || return 0
+    _cur_tok=$(read_kv_field "$_ldir/owner" "token" || true)
+    if [ "$_cur_tok" = "$_token" ]; then
+        rm -rf -- "$_ldir"
+    fi
+}
+
 sha256_one() {
     if command -v sha256sum >/dev/null 2>&1; then
         sha256sum "$1" | awk '{print $1}'
@@ -210,6 +529,7 @@ prune_generations_in_dir() {
     _pdir=$1
     _keep=$2
     _cur_ts=$3
+    _stale_age=${4:-3600}
     cd "$_pdir" || return 1
 
     # Fail closed: never prune anything unless the newly promoted generation
@@ -269,8 +589,14 @@ prune_generations_in_dir() {
         done
     } || return 1
 
+    # Only reap genuinely abandoned .staging.* directories past _stale_age
+    # (and never one whose active lease or live same-host PID indicates an
+    # in-flight backup).
     for _st in .staging.*; do
-        [ -d "$_st" ] && rm -rf -- "$_st"
+        [ -d "$_st" ] && [ ! -L "$_st" ] || continue
+        if is_staging_dir_stale "$_st" "$_stale_age"; then
+            rm -rf -- "$_st"
+        fi
     done
 
     chmod 700 .
@@ -279,13 +605,57 @@ prune_generations_in_dir() {
 EOF
 )
 
-prune_local_generations() {
-    local dir=$1 keep=$2 cur_ts=$3
+acquire_local_lock() {
     /bin/sh -eu -c "${GENERATION_UNIT_SH_LIB}
-prune_generations_in_dir $(sh_quote "$dir") $(sh_quote "$keep") $(sh_quote "$cur_ts")" 2>>"$LOG"
+acquire_dir_lock $(sh_quote "$LOCAL_LOCK_DIR") $(sh_quote "$LOCAL_HOST") $(sh_quote "$RUN_PID") $(sh_quote "$TS") $(sh_quote "$LOCAL_LOCK_TOKEN") $(sh_quote "$LOCK_TTL_SECS") $(sh_quote "$LOCAL_LOCK_WAIT_SECS")" 2>>"$LOG"
+}
+
+release_local_lock() {
+    /bin/sh -eu -c "${GENERATION_UNIT_SH_LIB}
+release_dir_lock $(sh_quote "$LOCAL_LOCK_DIR") $(sh_quote "$LOCAL_LOCK_TOKEN")" 2>>"$LOG"
+}
+
+write_local_stage_lease() {
+    local stage_dir=$1
+    /bin/sh -eu -c "${GENERATION_UNIT_SH_LIB}
+write_stage_lease $(sh_quote "$stage_dir") $(sh_quote "$TS") $(sh_quote "$LOCAL_HOST") $(sh_quote "$RUN_PID")" 2>>"$LOG"
+}
+
+refresh_remote_stage_lease() {
+    local rstage=$1
+    local q_rstage q_ts q_host q_pid remote_refresh
+    q_rstage=$(sh_quote "$rstage")
+    q_ts=$(sh_quote "$TS")
+    q_host=$(sh_quote "$LOCAL_HOST")
+    q_pid=$(sh_quote "$RUN_PID")
+    remote_refresh=$(cat <<EOF
+set -eu
+umask 077
+${GENERATION_UNIT_SH_LIB}
+write_stage_lease ${q_rstage} ${q_ts} ${q_host} ${q_pid}
+EOF
+)
+    "${SSH[@]}" "$NAS" "$remote_refresh" 2>>"$LOG"
+}
+
+prune_local_generations() {
+    local dir=$1 keep=$2 cur_ts=$3 stale_age=$4
+    /bin/sh -eu -c "${GENERATION_UNIT_SH_LIB}
+prune_generations_in_dir $(sh_quote "$dir") $(sh_quote "$keep") $(sh_quote "$cur_ts") $(sh_quote "$stale_age")" 2>>"$LOG"
 }
 
 log "=== backup $TS ==="
+
+lock_rc=0
+acquire_local_lock || lock_rc=$?
+if (( lock_rc != 0 )); then
+    log "ERROR: refusing overlapping backup $TS because local writer lock is busy ($LOCAL_LOCK_DIR)"
+    echo "ERROR: another k3s backup holds local writer lock ($LOCAL_LOCK_DIR)" >&2
+    exit "$lock_rc"
+fi
+LOCAL_LOCK_HELD=1
+
+find "$DEST" -maxdepth 1 -type f -exec chmod 600 {} +
 
 # Refuse to declare the backup set healthy while known plaintext generations
 # remain. Names are checked without reading or printing file contents.
@@ -316,6 +686,7 @@ require_executable "$RSYNC"
 # artifacts or trigger retention pruning of prior recoverable generations.
 STAGE_DIR=$(mktemp -d "$DEST/.staging.$TS.XXXXXX")
 chmod 700 "$STAGE_DIR"
+write_local_stage_lease "$STAGE_DIR"
 
 state_name="k3s-state.db.$TS.age"
 argocd_name="argocd-resources.no-secrets.$TS.yaml"
@@ -475,24 +846,29 @@ mv -f -- "$argocd_stage" "$argocd_out"
 mv -f -- "$sealed_stage" "$sealed_out"
 mv -f -- "$keys_stage" "$keys_out"
 mv -f -- "$manifest_stage" "$manifest_out"
+rm -f -- "$STAGE_DIR/.active_stage"
 rmdir -- "$STAGE_DIR" 2>/dev/null || rm -rf -- "$STAGE_DIR"
 STAGE_DIR=""
 log "complete generation $TS published locally"
 
 # Keep KEEP_LOCAL complete, SHA-256-verified local generations as atomic units.
 # Plaintext legacy names are intentionally not matched or deleted automatically.
-if ! prune_local_generations "$DEST" "$KEEP_LOCAL" "$TS"; then
+if ! prune_local_generations "$DEST" "$KEEP_LOCAL" "$TS" "$STALE_STAGE_MAX_AGE_SECS"; then
     log "ERROR: local complete-generation retention pruning failed"
     fail=1
 fi
 
 # 5. Stage this verified complete generation in a private temporary directory on
-#    the NAS, verify all 4 SHA-256 digests against the transferred manifest on
-#    the NAS, atomically promote the complete generation into NAS_DEST, and only
-#    then apply complete-generation unit retention.  A failed or partial transfer
-#    never pollutes NAS_DEST and never consumes a retention slot.
+#    the NAS (stamped with an active lease), verify all 4 SHA-256 digests
+#    against the transferred manifest on the NAS under an exclusive NAS writer
+#    lock, atomically promote the complete generation into NAS_DEST, and only
+#    then apply complete-generation unit retention (preserving any other
+#    writer's active staging directory).  A failed or partial transfer never
+#    pollutes NAS_DEST and never consumes a retention slot.
 quoted_nas_dest=$(sh_quote "$NAS_DEST")
 quoted_ts=$(sh_quote "$TS")
+quoted_local_host=$(sh_quote "$LOCAL_HOST")
+quoted_pid=$(sh_quote "$RUN_PID")
 if "${SSH[@]}" "$NAS" "umask 077; mkdir -p ${quoted_nas_dest} && chmod 700 ${quoted_nas_dest}" \
     2>>"$LOG"; then
     nas_legacy_rc=0
@@ -513,14 +889,24 @@ if "${SSH[@]}" "$NAS" "umask 077; mkdir -p ${quoted_nas_dest} && chmod 700 ${quo
 
     remote_stage=""
     nas_push_ok=1
-    if remote_stage=$("${SSH[@]}" "$NAS" \
-        "umask 077; d=\$(mktemp -d ${quoted_nas_dest}/.staging.${quoted_ts}.XXXXXX) && chmod 700 \"\$d\" && printf '%s\n' \"\$d\"" \
-        2>>"$LOG") && [[ -n "$remote_stage" && "$remote_stage" == "$NAS_DEST/.staging."* ]]; then
+    remote_create_stage=$(cat <<EOF
+set -eu
+umask 077
+${GENERATION_UNIT_SH_LIB}
+_d=\$(mktemp -d ${quoted_nas_dest}/.staging.${quoted_ts}.XXXXXX)
+chmod 700 "\$_d"
+write_stage_lease "\$_d" ${quoted_ts} ${quoted_local_host} ${quoted_pid}
+printf '%s\n' "\$_d"
+EOF
+)
+    if remote_stage=$("${SSH[@]}" "$NAS" "$remote_create_stage" 2>>"$LOG") \
+        && [[ -n "$remote_stage" && "$remote_stage" == "$NAS_DEST/.staging."* ]]; then
         for file in "$state_out" "$argocd_out" "$sealed_out" "$keys_out" "$manifest_out"; do
             if "$RSYNC" -a --chmod=u=rw,go= \
                 -e "$SSH_BIN -o BatchMode=yes -o ConnectTimeout=15" \
                 "$file" "$NAS:$remote_stage/" 2>>"$LOG"; then
                 log "NAS(stage) <- $(basename -- "$file")"
+                refresh_remote_stage_lease "$remote_stage" || true
             else
                 log "ERROR: NAS push failed for $(basename -- "$file")"
                 nas_push_ok=0
@@ -559,6 +945,10 @@ if "${SSH[@]}" "$NAS" "umask 077; mkdir -p ${quoted_nas_dest} && chmod 700 ${quo
     if (( nas_push_ok && fail == 0 )) && [[ -n "$remote_stage" ]]; then
         quoted_remote_stage=$(sh_quote "$remote_stage")
         quoted_keep_nas=$(sh_quote "$KEEP_NAS")
+        quoted_stale_age=$(sh_quote "$STALE_STAGE_MAX_AGE_SECS")
+        quoted_lock_ttl=$(sh_quote "$LOCK_TTL_SECS")
+        quoted_nas_lock_wait=$(sh_quote "$NAS_LOCK_WAIT_SECS")
+        quoted_nas_lock_token=$(sh_quote "$NAS_LOCK_TOKEN")
         remote_promote_and_prune=$(cat <<EOF
 set -eu
 umask 077
@@ -567,6 +957,24 @@ _stage=${quoted_remote_stage}
 _dest=${quoted_nas_dest}
 _ts=${quoted_ts}
 _keep=${quoted_keep_nas}
+_stale_age=${quoted_stale_age}
+_lock_ttl=${quoted_lock_ttl}
+_lock_wait=${quoted_nas_lock_wait}
+_owner_host=${quoted_local_host}
+_owner_pid=${quoted_pid}
+_lock_token=${quoted_nas_lock_token}
+_lock_dir="\${_dest}/.k3s-backup.lock"
+_lock_held=0
+_cleanup_remote_lock() {
+    if [ "\$_lock_held" -eq 1 ]; then
+        release_dir_lock "\$_lock_dir" "\$_lock_token"
+        _lock_held=0
+    fi
+}
+trap _cleanup_remote_lock EXIT
+trap 'exit 143' INT TERM HUP
+acquire_dir_lock "\$_lock_dir" "\$_owner_host" "\$_owner_pid" "\$_ts" "\$_lock_token" "\$_lock_ttl" "\$_lock_wait"
+_lock_held=1
 if ! verify_generation_in_dir "\$_stage" "\$_ts"; then
     rm -rf -- "\$_stage"
     echo "ERROR: remote staged generation \$_ts failed SHA-256 verification" >&2
@@ -583,8 +991,9 @@ mv -f -- "\$_stage/argocd-resources.no-secrets.\${_ts}.yaml" "\$_dest/argocd-res
 mv -f -- "\$_stage/sealedsecrets.\${_ts}.yaml" "\$_dest/sealedsecrets.\${_ts}.yaml"
 mv -f -- "\$_stage/sealedsecrets-controller-keys.\${_ts}.yaml.age" "\$_dest/sealedsecrets-controller-keys.\${_ts}.yaml.age"
 mv -f -- "\$_stage/k3s-manifest.\${_ts}.sha256" "\$_dest/k3s-manifest.\${_ts}.sha256"
+rm -f -- "\$_stage/.active_stage"
 rmdir -- "\$_stage" 2>/dev/null || rm -rf -- "\$_stage"
-prune_generations_in_dir "\$_dest" "\$_keep" "\$_ts"
+prune_generations_in_dir "\$_dest" "\$_keep" "\$_ts" "\$_stale_age"
 EOF
 )
         if "${SSH[@]}" "$NAS" "$remote_promote_and_prune" 2>>"$LOG"; then

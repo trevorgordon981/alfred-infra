@@ -37,7 +37,10 @@ Optional overrides:
 The backup job fails closed if `age`, the recipient file, this runbook, the
 SQLite source file, or expected SQLite schema/rows are missing. It never falls
 back to a plaintext copy and never publishes or prunes prior generations on a
-failed run.
+failed run. Off-box NAS uploads are staged in a private temporary directory,
+SHA-256-verified against the transferred manifest before atomic promotion, and
+pruned strictly as complete verified generation units so interrupted transfers
+or orphan artifacts never consume retention slots or evict restorable backups.
 
 ## Automated isolated restore drill
 

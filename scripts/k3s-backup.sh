@@ -43,6 +43,10 @@ readonly RESTORE_RUNBOOK="$SCRIPT_DIR/k3s-RESTORE.md"
 readonly RESTORE_SCRIPT="$SCRIPT_DIR/k3s-restore.sh"
 readonly -a SSH=("$SSH_BIN" -o ConnectTimeout=15 -o BatchMode=yes)
 
+if [[ ! "$TS" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    echo "ERROR: K3S_BACKUP_TS must contain only [A-Za-z0-9._-]" >&2
+    exit 2
+fi
 if [[ ! "$K3S_REQUIRED_TABLE" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
     echo "ERROR: K3S_REQUIRED_TABLE must be a valid SQL identifier" >&2
     exit 2
@@ -55,6 +59,10 @@ if [[ ! "$KEEP_NAS" =~ ^[0-9]+$ ]] || (( KEEP_NAS < 1 )); then
     echo "ERROR: K3S_BACKUP_KEEP_NAS must be a positive integer" >&2
     exit 2
 fi
+
+sh_quote() {
+    printf "'%s'" "${1//\'/\'\\\'\'}"
+}
 
 mkdir -p "$DEST" "$(dirname -- "$LOG")"
 chmod 700 "$DEST"
@@ -101,18 +109,180 @@ verify_age_envelope() {
     [[ "$hdr" == "age-encryption.org/v1" ]]
 }
 
-prune_local() {
-    local prefix=$1 suffix=$2 keep=$3 listing file index=0
-    local -a files
-    shopt -s nullglob
-    files=("$DEST"/"$prefix".*"$suffix")
-    shopt -u nullglob
-    ((${#files[@]} <= keep)) && return 0
-    listing=$(/bin/ls -1t -- "${files[@]}") || return 1
-    while IFS= read -r file; do
-        ((index += 1))
-        ((index <= keep)) || rm -f -- "$file"
-    done <<<"$listing"
+# Shared POSIX sh library for complete-generation manifest verification and
+# generation-unit retention pruning (used identically locally and on NAS).
+# Only complete, SHA-256-verified generations count toward KEEP_LOCAL/KEEP_NAS;
+# incomplete/corrupt/orphan files and stale .staging.* directories are cleaned
+# up without ever evicting a complete restorable generation.
+readonly GENERATION_UNIT_SH_LIB=$(cat <<'EOF'
+sha256_one() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    elif command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 "$1" | awk '{print $NF}'
+    else
+        python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$1"
+    fi
+}
+
+verify_generation_in_dir() {
+    _vdir=$1
+    _vts=$2
+    _f1="k3s-state.db.${_vts}.age"
+    _f2="argocd-resources.no-secrets.${_vts}.yaml"
+    _f3="sealedsecrets.${_vts}.yaml"
+    _f4="sealedsecrets-controller-keys.${_vts}.yaml.age"
+    _mf="k3s-manifest.${_vts}.sha256"
+
+    for _f in "$_f1" "$_f2" "$_f3" "$_f4" "$_mf"; do
+        [ -f "$_vdir/$_f" ] && [ ! -L "$_vdir/$_f" ] && [ -s "$_vdir/$_f" ] || return 1
+    done
+
+    _s1=0
+    _s2=0
+    _s3=0
+    _s4=0
+    _bad=0
+    while IFS= read -r _line || [ -n "$_line" ]; do
+        [ -n "$_line" ] || continue
+        _hash=$(printf '%s\n' "$_line" | awk '{print $1}')
+        _name=$(printf '%s\n' "$_line" | awk '{print $2}')
+        _extra=$(printf '%s\n' "$_line" | awk '{print $3}')
+        if [ -n "$_extra" ] || [ -z "$_hash" ] || [ -z "$_name" ]; then
+            _bad=1
+            break
+        fi
+        case "$_hash" in
+            *[!0-9a-fA-F]*)
+                _bad=1
+                break
+                ;;
+        esac
+        if [ "${#_hash}" -ne 64 ]; then
+            _bad=1
+            break
+        fi
+        case "$_name" in
+            "$_f1")
+                [ "$_s1" -eq 0 ] || { _bad=1; break; }
+                _s1=1
+                ;;
+            "$_f2")
+                [ "$_s2" -eq 0 ] || { _bad=1; break; }
+                _s2=1
+                ;;
+            "$_f3")
+                [ "$_s3" -eq 0 ] || { _bad=1; break; }
+                _s3=1
+                ;;
+            "$_f4")
+                [ "$_s4" -eq 0 ] || { _bad=1; break; }
+                _s4=1
+                ;;
+            *)
+                _bad=1
+                break
+                ;;
+        esac
+        _actual=$(sha256_one "$_vdir/$_name") || { _bad=1; break; }
+        if [ "$_actual" != "$_hash" ]; then
+            _bad=1
+            break
+        fi
+    done <"$_vdir/$_mf"
+
+    [ "$_bad" -eq 0 ] && [ "$_s1" -eq 1 ] && [ "$_s2" -eq 1 ] && [ "$_s3" -eq 1 ] && [ "$_s4" -eq 1 ]
+}
+
+remove_generation_files() {
+    _rts=$1
+    rm -f -- \
+        "k3s-state.db.${_rts}.age" \
+        "argocd-resources.no-secrets.${_rts}.yaml" \
+        "sealedsecrets.${_rts}.yaml" \
+        "sealedsecrets-controller-keys.${_rts}.yaml.age" \
+        "k3s-manifest.${_rts}.sha256"
+}
+
+prune_generations_in_dir() {
+    _pdir=$1
+    _keep=$2
+    _cur_ts=$3
+    cd "$_pdir" || return 1
+
+    # Fail closed: never prune anything unless the newly promoted generation
+    # itself passes complete-unit SHA-256 verification.
+    verify_generation_in_dir "." "$_cur_ts" || {
+        echo "ERROR: refusing retention pruning because current generation $_cur_ts failed verification" >&2
+        return 1
+    }
+
+    _cand_list=$(
+        {
+            for _p in k3s-state.db.*.age; do
+                [ -e "$_p" ] || [ -L "$_p" ] || continue
+                _t=${_p#k3s-state.db.}
+                printf '%s\n' "${_t%.age}"
+            done
+            for _p in argocd-resources.no-secrets.*.yaml; do
+                [ -e "$_p" ] || [ -L "$_p" ] || continue
+                _t=${_p#argocd-resources.no-secrets.}
+                printf '%s\n' "${_t%.yaml}"
+            done
+            for _p in sealedsecrets.*.yaml; do
+                [ -e "$_p" ] || [ -L "$_p" ] || continue
+                _t=${_p#sealedsecrets.}
+                printf '%s\n' "${_t%.yaml}"
+            done
+            for _p in sealedsecrets-controller-keys.*.yaml.age; do
+                [ -e "$_p" ] || [ -L "$_p" ] || continue
+                _t=${_p#sealedsecrets-controller-keys.}
+                printf '%s\n' "${_t%.yaml.age}"
+            done
+            for _p in k3s-manifest.*.sha256; do
+                [ -e "$_p" ] || [ -L "$_p" ] || continue
+                _t=${_p#k3s-manifest.}
+                printf '%s\n' "${_t%.sha256}"
+            done
+        } | LC_ALL=C sort -u | LC_ALL=C sort -r
+    ) || return 1
+
+    printf '%s\n' "$_cand_list" | {
+        _complete_count=0
+        while IFS= read -r _cts; do
+            [ -n "$_cts" ] || continue
+            case "$_cts" in
+                */*|"."|"..") continue ;;
+            esac
+            if verify_generation_in_dir "." "$_cts"; then
+                _complete_count=$((_complete_count + 1))
+                if [ "$_complete_count" -gt "$_keep" ]; then
+                    remove_generation_files "$_cts"
+                fi
+            else
+                # Incomplete/corrupt/orphan generation does not consume a
+                # retention slot and is cleaned up as a unit.
+                remove_generation_files "$_cts"
+            fi
+        done
+    } || return 1
+
+    for _st in .staging.*; do
+        [ -d "$_st" ] && rm -rf -- "$_st"
+    done
+
+    chmod 700 .
+    find . -maxdepth 1 -type f ! -name 'k3s-restore.sh' -exec chmod 600 {} +
+}
+EOF
+)
+
+prune_local_generations() {
+    local dir=$1 keep=$2 cur_ts=$3
+    /bin/sh -eu -c "${GENERATION_UNIT_SH_LIB}
+prune_generations_in_dir $(sh_quote "$dir") $(sh_quote "$keep") $(sh_quote "$cur_ts")" 2>>"$LOG"
 }
 
 log "=== backup $TS ==="
@@ -305,24 +475,29 @@ mv -f -- "$argocd_stage" "$argocd_out"
 mv -f -- "$sealed_stage" "$sealed_out"
 mv -f -- "$keys_stage" "$keys_out"
 mv -f -- "$manifest_stage" "$manifest_out"
+rmdir -- "$STAGE_DIR" 2>/dev/null || rm -rf -- "$STAGE_DIR"
+STAGE_DIR=""
 log "complete generation $TS published locally"
 
-# Keep KEEP_LOCAL complete local generations.  Plaintext legacy names are
-# intentionally not matched or deleted automatically.
-prune_local k3s-state.db .age "$KEEP_LOCAL" || fail=1
-prune_local argocd-resources.no-secrets .yaml "$KEEP_LOCAL" || fail=1
-prune_local sealedsecrets .yaml "$KEEP_LOCAL" || fail=1
-prune_local sealedsecrets-controller-keys .yaml.age "$KEEP_LOCAL" || fail=1
-prune_local k3s-manifest .sha256 "$KEEP_LOCAL" || fail=1
+# Keep KEEP_LOCAL complete, SHA-256-verified local generations as atomic units.
+# Plaintext legacy names are intentionally not matched or deleted automatically.
+if ! prune_local_generations "$DEST" "$KEEP_LOCAL" "$TS"; then
+    log "ERROR: local complete-generation retention pruning failed"
+    fail=1
+fi
 
-# 5. Push only this verified complete generation off-box.  Every remote file is
-#    forced to mode 0600 and the backup directory to 0700.  Remote retention
-#    runs ONLY after all generation files transfer cleanly.
-if "${SSH[@]}" "$NAS" "umask 077; mkdir -p '$NAS_DEST' && chmod 700 '$NAS_DEST'" \
+# 5. Stage this verified complete generation in a private temporary directory on
+#    the NAS, verify all 4 SHA-256 digests against the transferred manifest on
+#    the NAS, atomically promote the complete generation into NAS_DEST, and only
+#    then apply complete-generation unit retention.  A failed or partial transfer
+#    never pollutes NAS_DEST and never consumes a retention slot.
+quoted_nas_dest=$(sh_quote "$NAS_DEST")
+quoted_ts=$(sh_quote "$TS")
+if "${SSH[@]}" "$NAS" "umask 077; mkdir -p ${quoted_nas_dest} && chmod 700 ${quoted_nas_dest}" \
     2>>"$LOG"; then
     nas_legacy_rc=0
     "${SSH[@]}" "$NAS" \
-        "legacy=\$(find '$NAS_DEST' -maxdepth 1 -type f \
+        "legacy=\$(find ${quoted_nas_dest} -maxdepth 1 -type f \
             \\( \\( -name 'k3s-state.db.*' ! -name '*.age' \\) \
                -o -name 'argocd-state.*.yaml' \
                -o \\( -name 'sealedsecrets-controller-keys.*.yaml' ! -name '*.age' \\) \\) \
@@ -336,18 +511,28 @@ if "${SSH[@]}" "$NAS" "umask 077; mkdir -p '$NAS_DEST' && chmod 700 '$NAS_DEST'"
         fail=1
     fi
 
+    remote_stage=""
     nas_push_ok=1
-    for file in "$state_out" "$argocd_out" "$sealed_out" "$keys_out" "$manifest_out"; do
-        if "$RSYNC" -a --chmod=u=rw,go= \
-            -e "$SSH_BIN -o BatchMode=yes -o ConnectTimeout=15" \
-            "$file" "$NAS:$NAS_DEST/" 2>>"$LOG"; then
-            log "NAS <- $(basename -- "$file")"
-        else
-            log "ERROR: NAS push failed for $(basename -- "$file")"
-            nas_push_ok=0
-            fail=1
-        fi
-    done
+    if remote_stage=$("${SSH[@]}" "$NAS" \
+        "umask 077; d=\$(mktemp -d ${quoted_nas_dest}/.staging.${quoted_ts}.XXXXXX) && chmod 700 \"\$d\" && printf '%s\n' \"\$d\"" \
+        2>>"$LOG") && [[ -n "$remote_stage" && "$remote_stage" == "$NAS_DEST/.staging."* ]]; then
+        for file in "$state_out" "$argocd_out" "$sealed_out" "$keys_out" "$manifest_out"; do
+            if "$RSYNC" -a --chmod=u=rw,go= \
+                -e "$SSH_BIN -o BatchMode=yes -o ConnectTimeout=15" \
+                "$file" "$NAS:$remote_stage/" 2>>"$LOG"; then
+                log "NAS(stage) <- $(basename -- "$file")"
+            else
+                log "ERROR: NAS push failed for $(basename -- "$file")"
+                nas_push_ok=0
+                fail=1
+            fi
+        done
+    else
+        log "ERROR: could not create remote staging directory on NAS"
+        remote_stage=""
+        nas_push_ok=0
+        fail=1
+    fi
 
     if "$RSYNC" -a --chmod=u=rw,go= \
         -e "$SSH_BIN -o BatchMode=yes -o ConnectTimeout=15" \
@@ -371,18 +556,50 @@ if "${SSH[@]}" "$NAS" "umask 077; mkdir -p '$NAS_DEST' && chmod 700 '$NAS_DEST'"
         fi
     fi
 
-    if (( nas_push_ok && fail == 0 )); then
-        nas_tail=$((KEEP_NAS + 1))
-        if "${SSH[@]}" "$NAS" \
-            "cd '$NAS_DEST' && for p in 'k3s-state.db.*.age' 'argocd-resources.no-secrets.*.yaml' 'sealedsecrets.*.yaml' 'sealedsecrets-controller-keys.*.yaml.age' 'k3s-manifest.*.sha256'; do ls -1t \$p 2>/dev/null | tail -n +${nas_tail} | xargs -r rm -f; done && chmod 700 . && find . -maxdepth 1 -type f ! -name 'k3s-restore.sh' -exec chmod 600 {} +" \
-            2>>"$LOG"; then
-            log "NAS retention and permissions applied"
+    if (( nas_push_ok && fail == 0 )) && [[ -n "$remote_stage" ]]; then
+        quoted_remote_stage=$(sh_quote "$remote_stage")
+        quoted_keep_nas=$(sh_quote "$KEEP_NAS")
+        remote_promote_and_prune=$(cat <<EOF
+set -eu
+umask 077
+${GENERATION_UNIT_SH_LIB}
+_stage=${quoted_remote_stage}
+_dest=${quoted_nas_dest}
+_ts=${quoted_ts}
+_keep=${quoted_keep_nas}
+if ! verify_generation_in_dir "\$_stage" "\$_ts"; then
+    rm -rf -- "\$_stage"
+    echo "ERROR: remote staged generation \$_ts failed SHA-256 verification" >&2
+    exit 1
+fi
+chmod 600 \
+    "\$_stage/k3s-state.db.\${_ts}.age" \
+    "\$_stage/argocd-resources.no-secrets.\${_ts}.yaml" \
+    "\$_stage/sealedsecrets.\${_ts}.yaml" \
+    "\$_stage/sealedsecrets-controller-keys.\${_ts}.yaml.age" \
+    "\$_stage/k3s-manifest.\${_ts}.sha256"
+mv -f -- "\$_stage/k3s-state.db.\${_ts}.age" "\$_dest/k3s-state.db.\${_ts}.age"
+mv -f -- "\$_stage/argocd-resources.no-secrets.\${_ts}.yaml" "\$_dest/argocd-resources.no-secrets.\${_ts}.yaml"
+mv -f -- "\$_stage/sealedsecrets.\${_ts}.yaml" "\$_dest/sealedsecrets.\${_ts}.yaml"
+mv -f -- "\$_stage/sealedsecrets-controller-keys.\${_ts}.yaml.age" "\$_dest/sealedsecrets-controller-keys.\${_ts}.yaml.age"
+mv -f -- "\$_stage/k3s-manifest.\${_ts}.sha256" "\$_dest/k3s-manifest.\${_ts}.sha256"
+rmdir -- "\$_stage" 2>/dev/null || rm -rf -- "\$_stage"
+prune_generations_in_dir "\$_dest" "\$_keep" "\$_ts"
+EOF
+)
+        if "${SSH[@]}" "$NAS" "$remote_promote_and_prune" 2>>"$LOG"; then
+            log "NAS generation $TS verified, promoted, and unit retention applied"
         else
-            log "ERROR: NAS retention/permission update failed"
+            log "ERROR: NAS generation promotion/retention failed"
+            "${SSH[@]}" "$NAS" "rm -rf -- ${quoted_remote_stage}" 2>>"$LOG" || true
             fail=1
         fi
     else
-        log "WARNING: skipping NAS retention because transfer or verification failed"
+        if [[ -n "$remote_stage" ]]; then
+            quoted_remote_stage=$(sh_quote "$remote_stage")
+            "${SSH[@]}" "$NAS" "rm -rf -- ${quoted_remote_stage}" 2>>"$LOG" || true
+        fi
+        log "WARNING: skipping NAS promotion and retention because transfer or verification failed"
     fi
 else
     log "ERROR: NAS unreachable; local encrypted copies kept, NAS push skipped"

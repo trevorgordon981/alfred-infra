@@ -32,11 +32,11 @@ Adapt the role labels (`rag`, `voice`) to whatever workloads your GPU nodes run.
 | File | Purpose |
 |------|---------|
 | `alfred-backup.sh` | Versioned cold backup. Creates immutable, SHA-256-verified snapshot generations (`snapshots/<TS>/` + atomic `latest` symlink) across both GPU nodes so source deletions never erase prior recoverable generations. |
-| `scripts/config-backup.sh` | Fail-closed, secret-excluding configuration snapshot to a credential-free SSH/verified-HTTPS remote, enforced by content-based secret scanning on staged files and pending commits. |
-| `scripts/secret-scan.py` | Dependency-free content-based secret scanner used by `scripts/config-backup.sh` to block private keys, provider tokens, credentialed URLs, and YAML/plist inline secrets. |
+| `scripts/config-backup.sh` | Fail-closed, secret-filtered configuration snapshot to a credential-free SSH/verified-HTTPS remote, enforced by `scripts/secret-scan.py` on staged blobs, tracked files, and pending commits (rejecting symlinks, unreadable Git objects, and unsupported binary blobs; defense-in-depth over supported formats rather than a formal guarantee against arbitrary unlabelled inline credentials). |
+| `scripts/secret-scan.py` | Dependency-free, fail-closed content-based secret scanner supporting UTF-8/UTF-16/UTF-32 text, JSON, and XML/binary plists; detects private keys, provider tokens, credentialed URLs, and structured secrets, while rejecting unreadable files/Git blobs, broken symlinks, and unsupported binary blobs (with optional `--reject-symlinks`). |
 | `scripts/backup-guard.sh` | Preserves the wrapped backup status and advances a heartbeat only after genuine success. |
 | `scripts/sqlite-safe-backup.sh` | Fail-closed SQLite backup helper: refuses missing/empty sources before calling `sqlite3`, opens read-only via URI, and verifies `PRAGMA integrity_check` plus non-empty schema/rows. |
-| `scripts/k3s-backup.sh` | Encrypts the validated k3s datastore and Sealed Secrets controller keys with `age`; gates publication and retention on complete-generation verification; omits ordinary Kubernetes Secrets. |
+| `scripts/k3s-backup.sh` | Encrypts the validated k3s datastore and Sealed Secrets controller keys with `age`; stages and SHA-256-verifies complete generations locally and off-box before atomic promotion, counting/pruning strictly complete verified generation units so interrupted transfers never evict restorable backups; omits ordinary Kubernetes Secrets. |
 | `scripts/k3s-restore.sh` | Executable restore and isolated restore-drill script: verifies SHA-256 manifests, decrypts age artifacts, validates SQLite schema/integrity, and stages mode-`0600` files in an isolated target directory. |
 | `scripts/k3s-RESTORE.md` | Required restore/legacy-plaintext cleanup and isolated drill procedure. |
 | `scripts/alfred-status-api.py` | Loopback-only, fail-closed bearer-authenticated read-only status bridge. |

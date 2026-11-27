@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
-# Daily secret-free snapshot of host configuration -> private Git remote.
+# Daily secret-filtered snapshot of host configuration -> private Git remote.
 #
-# Live credentials are deliberately excluded AND blocked by a content-based
-# secret scanner across staged blobs, tracked files, and every pending commit
-# before push.  A private Git server is not a secrets manager: repository
-# clones, object databases, logs, and future mirrors all expand the blast
-# radius of a credential committed here.
+# Live .env files, private key extensions, and opaque binary/database/archive
+# artifacts are excluded AND staged blobs, tracked files, and pending commits
+# are verified fail-closed by `scripts/secret-scan.py` (supporting UTF-8/UTF-16/
+# UTF-32 text, JSON, and XML/binary plists, while blocking symlinks, unreadable
+# Git objects, and unsupported binary blobs).
+#
+# Scope note: heuristic + structured secret scanning is defense-in-depth over
+# supported formats and cannot formally guarantee absence of arbitrary unlabelled
+# or obfuscated inline credentials.  A private Git server is not a secrets
+# manager: keep live credentials outside synced paths.
 #
 # Set NOPUSH=1 to commit without pushing.
 set -Eeuo pipefail
@@ -26,12 +31,30 @@ readonly -a EX=(
     --exclude='*.key'
     --exclude='*.pem'
     --exclude='*.p12'
+    --exclude='*.pfx'
+    --exclude='*.jks'
+    --exclude='*.keystore'
+    --exclude='*.keychain*'
     --exclude='*.age'
     --exclude='id_rsa*'
     --exclude='id_ed25519*'
     --exclude='*.safetensors'
     --exclude='*.bin'
     --exclude='*.gguf'
+    --exclude='*.db'
+    --exclude='*.db-wal'
+    --exclude='*.db-shm'
+    --exclude='*.sqlite'
+    --exclude='*.sqlite3'
+    --exclude='*.pkl'
+    --exclude='*.pickle'
+    --exclude='*.parquet'
+    --exclude='*.zip'
+    --exclude='*.tar'
+    --exclude='*.tar.*'
+    --exclude='*.tgz'
+    --exclude='*.gz'
+    --exclude='*.7z'
     --exclude='__pycache__'
     --exclude='*.pyc'
     --exclude='*.bak*'
@@ -137,14 +160,14 @@ assert_no_tracked_live_env() {
 }
 
 scan_staged_and_tracked_secrets() {
-    if ! python3 "$SECRET_SCANNER" --staged "$R" --tracked "$R"; then
+    if ! python3 "$SECRET_SCANNER" --reject-symlinks --staged "$R" --tracked "$R"; then
         git -C "$R" reset -q || true
         die "content secret-scan blocked staged/tracked files; refusing to commit"
     fi
 }
 
 scan_pending_commits_for_secrets() {
-    if ! python3 "$SECRET_SCANNER" --pending-commits "$R" --remote origin --branch main; then
+    if ! python3 "$SECRET_SCANNER" --reject-symlinks --pending-commits "$R" --remote origin --branch main; then
         die "content secret-scan blocked pending commit(s); refusing to push"
     fi
 }

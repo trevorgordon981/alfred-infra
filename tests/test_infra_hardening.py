@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Isolated end-to-end regression tests for INF-1 through INF-5 hardening.
+"""Isolated end-to-end regression tests for INF-1 through INF-6 hardening.
 
 Covers:
   - INF-1: SQLite fail-closed backup (missing source, 0-byte source, zero-table
@@ -7,16 +7,23 @@ Covers:
            and isolated end-to-end k3s-backup.sh -> k3s-restore.sh drill).
   - INF-2: Versioned immutable backup generations in alfred-backup.sh so source
            deletions preserve prior restorable generations on all destinations.
-  - INF-3: Content-based secret-scan guard on staged blobs, tracked files, and
-           pending commits in scripts/config-backup.sh.
+  - INF-3: Fail-closed content-based secret-scan guard on staged blobs, tracked
+           files, and pending commits in scripts/config-backup.sh (including
+           binary plists, UTF-16, JSON escapes, unreadable files/Git blobs,
+           symlinks, and unsupported binary blobs).
   - INF-4: Scoped private bind policy, digest-pinned binary/container installs,
            and socket-scope postcondition verification in setup-monitoring.sh.
   - INF-5: Required environment variables (no author-specific host/IP defaults).
+  - INF-6: Staged remote verification + complete-generation unit retention in
+           scripts/k3s-backup.sh so failed manifest transfers and orphan/corrupt
+           artifacts never consume retention slots or evict restorable backups.
 """
 
 from __future__ import annotations
 
+import json
 import os
+import plistlib
 import shutil
 import sqlite3
 import stat
@@ -480,6 +487,169 @@ class K3sBackupAndIsolatedRestoreTests(unittest.TestCase):
             self.assertNotEqual(live_refusal.returncode, 0)
             self.assertIn("refusing to restore directly into live k3s path", live_refusal.stderr)
 
+    def _restore_and_assert(
+        self,
+        backup_dir: Path,
+        ts: str,
+        identity: Path,
+        target_dir: Path,
+        expected_rows: int,
+    ) -> None:
+        restore = subprocess.run(
+            [
+                "bash",
+                str(K3S_RESTORE),
+                "--backup-dir",
+                str(backup_dir),
+                "--timestamp",
+                ts,
+                "--identity",
+                str(identity),
+                "--target-dir",
+                str(target_dir),
+                "--require-manifest",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(restore.returncode, 0, f"restore failed for {ts}: {restore.stderr}")
+        self.assertIn("restore_status=ok", restore.stdout)
+        self.assertIn(f"kine_rows={expected_rows}", restore.stdout)
+        restored_db = target_dir / "db" / "state.db"
+        conn = sqlite3.connect(f"file:{restored_db}?mode=ro", uri=True)
+        try:
+            self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(conn.execute("SELECT count(*) FROM kine").fetchone()[0], expected_rows)
+        finally:
+            conn.close()
+
+    def test_failed_manifest_transfer_preserves_keep_nas_complete_generations_inf6(self):
+        """INF-6 regression: complete (#1), failed manifest transfer (#2), complete (#3)
+        with KEEP_NAS=2 must leave 2 complete, independently restorable NAS generations."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            h = self._build_k3s_harness(root)
+
+            ts1 = "20261126T010000Z"
+            ts2 = "20261126T020000Z"
+            ts3 = "20261126T030000Z"
+            ts4 = "20261126T040000Z"
+
+            db1 = root / "state1.db"
+            _create_k3s_db(db1, with_kine=True, rows=3)
+            r1 = self._run_k3s_backup(h, db1, ts1)
+            self.assertEqual(r1.returncode, 0, h["log_file"].read_text(encoding="utf-8"))
+            self._restore_and_assert(h["nas_dest"], ts1, h["identity"], root / "restore-1-initial", 3)
+
+            # Inject a fault into the rsync shim that fails ONLY on ts2's manifest transfer
+            # after all 4 data artifacts for ts2 have transferred.
+            rsync_shim = h["shims"] / "rsync"
+            orig_rsync = rsync_shim.read_text(encoding="utf-8")
+            _make_executable(
+                rsync_shim,
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                f"for arg in \"$@\"; do\n"
+                f"  if [[ \"$arg\" == *\"k3s-manifest.{ts2}.sha256\"* ]]; then\n"
+                f"    echo \"injected manifest transfer failure\" >&2\n"
+                f"    exit 23\n"
+                f"  fi\n"
+                f"done\n"
+                + orig_rsync.removeprefix("#!/usr/bin/env bash\nset -euo pipefail\n"),
+            )
+
+            db2 = root / "state2.db"
+            _create_k3s_db(db2, with_kine=True, rows=5)
+            r2 = self._run_k3s_backup(h, db2, ts2)
+            self.assertNotEqual(r2.returncode, 0, "failed manifest transfer must fail the backup run")
+
+            # Failed ts2 must not pollute NAS_DEST or leave staging directories behind.
+            self.assertEqual(list(h["nas_dest"].glob(f"*{ts2}*")), [])
+            self.assertEqual(list(h["nas_dest"].glob(".staging.*")), [])
+
+            # Restore normal rsync and run healthy generation #3.
+            _make_executable(rsync_shim, orig_rsync)
+            db3 = root / "state3.db"
+            _create_k3s_db(db3, with_kine=True, rows=7)
+            r3 = self._run_k3s_backup(h, db3, ts3)
+            self.assertEqual(r3.returncode, 0, h["log_file"].read_text(encoding="utf-8"))
+
+            # Both #1 and #3 must be complete and independently restorable on NAS (KEEP_NAS=2).
+            self._restore_and_assert(h["nas_dest"], ts1, h["identity"], root / "restore-1-after-3", 3)
+            self._restore_and_assert(h["nas_dest"], ts3, h["identity"], root / "restore-3-after-3", 7)
+            self.assertEqual(list(h["nas_dest"].glob(f"*{ts2}*")), [])
+
+            # Healthy generation #4 with KEEP_NAS=2 must evict #1 as a complete 5-file unit
+            # (leaving zero orphan manifests or orphan data files) while preserving #3 and #4.
+            db4 = root / "state4.db"
+            _create_k3s_db(db4, with_kine=True, rows=9)
+            r4 = self._run_k3s_backup(h, db4, ts4)
+            self.assertEqual(r4.returncode, 0, h["log_file"].read_text(encoding="utf-8"))
+            self.assertEqual(list(h["nas_dest"].glob(f"*{ts1}*")), [])
+            self._restore_and_assert(h["nas_dest"], ts3, h["identity"], root / "restore-3-after-4", 7)
+            self._restore_and_assert(h["nas_dest"], ts4, h["identity"], root / "restore-4-after-4", 9)
+
+    def test_preexisting_orphan_and_corrupt_generations_never_consume_retention_slots_inf6(self):
+        """INF-6 unit-pruning regression: pre-existing orphan data files, corrupt-checksum
+        generations, and stale .staging dirs on NAS or locally must be cleaned up without
+        consuming KEEP_NAS/KEEP_LOCAL slots or evicting complete restorable generations."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            h = self._build_k3s_harness(root)
+
+            ts1 = "20261126T010000Z"
+            ts_orphan = "20261126T020000Z"
+            ts_corrupt = "20261126T023000Z"
+            ts3 = "20261126T030000Z"
+
+            db1 = root / "state1.db"
+            _create_k3s_db(db1, with_kine=True, rows=2)
+            r1 = self._run_k3s_backup(h, db1, ts1)
+            self.assertEqual(r1.returncode, 0, h["log_file"].read_text(encoding="utf-8"))
+
+            # Plant incomplete (missing manifest), corrupt (mismatched SHA-256), and stale
+            # staging artifacts in BOTH local dest and NAS dest.
+            for base_dir in (h["dest"], h["nas_dest"]):
+                for src_name, dst_name in (
+                    (f"k3s-state.db.{ts1}.age", f"k3s-state.db.{ts_orphan}.age"),
+                    (f"argocd-resources.no-secrets.{ts1}.yaml", f"argocd-resources.no-secrets.{ts_orphan}.yaml"),
+                    (f"sealedsecrets.{ts1}.yaml", f"sealedsecrets.{ts_orphan}.yaml"),
+                    (f"sealedsecrets-controller-keys.{ts1}.yaml.age", f"sealedsecrets-controller-keys.{ts_orphan}.yaml.age"),
+                ):
+                    shutil.copy2(base_dir / src_name, base_dir / dst_name)
+
+                for src_name, dst_name in (
+                    (f"k3s-state.db.{ts1}.age", f"k3s-state.db.{ts_corrupt}.age"),
+                    (f"argocd-resources.no-secrets.{ts1}.yaml", f"argocd-resources.no-secrets.{ts_corrupt}.yaml"),
+                    (f"sealedsecrets.{ts1}.yaml", f"sealedsecrets.{ts_corrupt}.yaml"),
+                    (f"sealedsecrets-controller-keys.{ts1}.yaml.age", f"sealedsecrets-controller-keys.{ts_corrupt}.yaml.age"),
+                ):
+                    shutil.copy2(base_dir / src_name, base_dir / dst_name)
+                manifest_text = (base_dir / f"k3s-manifest.{ts1}.sha256").read_text(encoding="utf-8")
+                (base_dir / f"k3s-manifest.{ts_corrupt}.sha256").write_text(
+                    manifest_text.replace(ts1, ts_corrupt),
+                    encoding="utf-8",
+                )
+                # Corrupt one artifact so ts_corrupt fails manifest SHA-256 verification.
+                (base_dir / f"sealedsecrets.{ts_corrupt}.yaml").write_text("corrupted: true\n", encoding="utf-8")
+
+                stale_stage = base_dir / ".staging.20261126T024500Z.aborted"
+                stale_stage.mkdir(mode=0o700)
+                (stale_stage / "partial.tmp").write_text("leftover\n", encoding="utf-8")
+
+            db3 = root / "state3.db"
+            _create_k3s_db(db3, with_kine=True, rows=6)
+            r3 = self._run_k3s_backup(h, db3, ts3)
+            self.assertEqual(r3.returncode, 0, h["log_file"].read_text(encoding="utf-8"))
+
+            for label, base_dir in (("local", h["dest"]), ("nas", h["nas_dest"])):
+                self.assertEqual(list(base_dir.glob(f"*{ts_orphan}*")), [], f"{label} orphan not cleaned")
+                self.assertEqual(list(base_dir.glob(f"*{ts_corrupt}*")), [], f"{label} corrupt gen not cleaned")
+                self.assertEqual(list(base_dir.glob(".staging.*")), [], f"{label} stale staging dir not cleaned")
+                self._restore_and_assert(base_dir, ts1, h["identity"], root / f"restore-{label}-1", 2)
+                self._restore_and_assert(base_dir, ts3, h["identity"], root / f"restore-{label}-3", 6)
+
 
 class VersionedBackupGenerationTests(unittest.TestCase):
     def _build_remote_shims(self, root: Path, spark_a_home: Path, spark_b_home: Path) -> Path:
@@ -851,6 +1021,304 @@ class ConfigBackupSecretGuardTests(unittest.TestCase):
             self.assertNotEqual(blocked.returncode, 0)
             self.assertIn("pending commit", blocked.stderr)
             self.assertNotIn(synth_tok, blocked.stderr)
+
+    def test_secret_scanner_handles_binary_plist_utf16_json_and_binary_rejection_inf3(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            synth_sk = "sk-" + "proj-" + "SyntheticBinaryToken0123456789ABCDEF"
+            synth_pw = "Correct Horse Battery Staple 9876"
+            synth_db_pw = "SynthDbPass987654321"
+
+            # 1. Binary Apple plist (`bplist00`) with secret must be parsed and blocked.
+            bplist_bad = root / "agent-bad.plist"
+            bplist_bad.write_bytes(
+                plistlib.dumps(
+                    {"Label": "ai.alfred.demo", "EnvironmentVariables": {"API_TOKEN": synth_sk}},
+                    fmt=plistlib.FMT_BINARY,
+                )
+            )
+            res_bplist_bad = subprocess.run(
+                ["python3", str(SECRET_SCANNER), "--paths", str(bplist_bad)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_bplist_bad.returncode, 1)
+            self.assertIn("BLOCKED", res_bplist_bad.stderr)
+            self.assertNotIn(synth_sk, res_bplist_bad.stderr)
+
+            # Clean binary plist with non-secret values must pass.
+            bplist_ok = root / "agent-ok.plist"
+            bplist_ok.write_bytes(
+                plistlib.dumps(
+                    {"Label": "ai.alfred.demo", "KeepAlive": True},
+                    fmt=plistlib.FMT_BINARY,
+                )
+            )
+            res_bplist_ok = subprocess.run(
+                ["python3", str(SECRET_SCANNER), "--paths", str(bplist_ok)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_bplist_ok.returncode, 0, res_bplist_ok.stderr)
+
+            # Corrupt binary plist must fail closed.
+            bplist_corrupt = root / "corrupt.plist"
+            bplist_corrupt.write_bytes(b"bplist00\xff\xff\x00broken")
+            res_corrupt = subprocess.run(
+                ["python3", str(SECRET_SCANNER), "--paths", str(bplist_corrupt)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_corrupt.returncode, 1)
+            self.assertIn("corrupt-binary-plist", res_corrupt.stderr)
+
+            # 2. UTF-16 LE/BE (with BOM and BOM-less) secret files must be decoded and blocked.
+            utf16_cases = [
+                ("utf16-le-bom.yaml", f"api_key: {synth_sk}\n".encode("utf-16")),
+                ("utf16-be-bom.yaml", f"api_key: {synth_sk}\n".encode("utf-16-be")),
+                ("utf16-le-nobom.yaml", f"api_key: {synth_sk}\n".encode("utf-16-le")),
+            ]
+            for name, payload in utf16_cases:
+                if name == "utf16-be-bom.yaml":
+                    payload = b"\xfe\xff" + payload
+                f = root / name
+                f.write_bytes(payload)
+                res = subprocess.run(
+                    ["python3", str(SECRET_SCANNER), "--paths", str(f)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 1, f"{name} must be blocked")
+                self.assertNotIn(synth_sk, res.stderr)
+
+            # 3. JSON unicode escapes, quoted passwords with spaces, and postgres credentialed URLs.
+            escaped_json = root / "escaped.json"
+            escaped_json.write_text(
+                '{"nested": {"note": "\\u0073\\u006b-proj-SyntheticJsonEscaped0123456789"}}\n',
+                encoding="utf-8",
+            )
+            res_json = subprocess.run(
+                ["python3", str(SECRET_SCANNER), "--paths", str(escaped_json)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_json.returncode, 1)
+            self.assertNotIn("SyntheticJsonEscaped", res_json.stderr)
+
+            spaced_pw = root / "spaced.yaml"
+            spaced_pw.write_text(f'db_password: "{synth_pw}"\n', encoding="utf-8")
+            res_pw = subprocess.run(
+                ["python3", str(SECRET_SCANNER), "--paths", str(spaced_pw)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_pw.returncode, 1)
+            self.assertNotIn(synth_pw, res_pw.stderr)
+
+            pg_url = root / "db.env"
+            pg_url.write_text(
+                "DATABASE_URL=" + "postgres://" + "admin:" + synth_db_pw + "@10.0.0.5:5432/app\n",
+                encoding="utf-8",
+            )
+            res_pg = subprocess.run(
+                ["python3", str(SECRET_SCANNER), "--paths", str(pg_url)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_pg.returncode, 1)
+            self.assertIn("credentialed-url", res_pg.stderr)
+            self.assertNotIn(synth_db_pw, res_pg.stderr)
+
+            # 4. Unsupported opaque binary blobs & NUL-prefix evasion must fail closed.
+            opaque_bin = root / "blob.png"
+            opaque_bin.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfe")
+            res_bin = subprocess.run(
+                ["python3", str(SECRET_SCANNER), "--paths", str(opaque_bin)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_bin.returncode, 1)
+            self.assertIn("unsupported-binary", res_bin.stderr)
+
+            # Explicit extension allowlist permits clean binary but still catches embedded tokens.
+            res_allow_ok = subprocess.run(
+                ["python3", str(SECRET_SCANNER), "--allow-binary-ext", ".png", "--paths", str(opaque_bin)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_allow_ok.returncode, 0, res_allow_ok.stderr)
+
+            nul_evasion = root / "evasion.png"
+            nul_evasion.write_bytes(b"\x00\x00\x00" + synth_sk.encode("ascii"))
+            res_evasion = subprocess.run(
+                ["python3", str(SECRET_SCANNER), "--allow-binary-ext", ".png", "--paths", str(nul_evasion)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_evasion.returncode, 1)
+            self.assertIn("binary-embedded:provider-sk-token", res_evasion.stderr)
+            self.assertNotIn(synth_sk, res_evasion.stderr)
+
+    def test_secret_scanner_fails_closed_on_unreadable_missing_symlinks_and_corrupt_git_blobs_inf3(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Missing --paths target must fail closed (exit 2).
+            missing_res = subprocess.run(
+                ["python3", str(SECRET_SCANNER), "--paths", str(root / "does-not-exist.yaml")],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(missing_res.returncode, 2)
+
+            # 2. Broken symlink must fail closed (exit 2).
+            broken_link = root / "broken.yaml"
+            broken_link.symlink_to(root / "missing-target.yaml")
+            broken_res = subprocess.run(
+                ["python3", str(SECRET_SCANNER), "--paths", str(broken_link)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(broken_res.returncode, 2)
+
+            # 3. Symlinked directory inside scanned dir must fail closed (exit 1).
+            scan_dir = root / "scan-tree"
+            scan_dir.mkdir()
+            ext_dir = root / "external-dir"
+            ext_dir.mkdir()
+            (ext_dir / "note.txt").write_text("hello\n", encoding="utf-8")
+            (scan_dir / "linked-dir").symlink_to(ext_dir)
+            dir_link_res = subprocess.run(
+                ["python3", str(SECRET_SCANNER), "--paths", str(scan_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(dir_link_res.returncode, 1)
+            self.assertIn("symlink-directory-unscanned", dir_link_res.stderr)
+
+            # 4. --reject-symlinks rejects even a valid symlink to a clean file.
+            clean_file = root / "clean.txt"
+            clean_file.write_text("ok: true\n", encoding="utf-8")
+            valid_link = root / "valid-link.txt"
+            valid_link.symlink_to(clean_file)
+            reject_link_res = subprocess.run(
+                ["python3", str(SECRET_SCANNER), "--reject-symlinks", "--paths", str(valid_link)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(reject_link_res.returncode, 1)
+            self.assertIn("symlink-rejected", reject_link_res.stderr)
+
+            # 5. Unreadable file (chmod 000) must fail closed (skip only if running as root).
+            if os.geteuid() != 0:
+                unreadable = root / "unreadable.yaml"
+                unreadable.write_text("ok: true\n", encoding="utf-8")
+                unreadable.chmod(0o000)
+                try:
+                    unreadable_res = subprocess.run(
+                        ["python3", str(SECRET_SCANNER), "--paths", str(unreadable)],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(unreadable_res.returncode, 2)
+                finally:
+                    unreadable.chmod(0o600)
+
+            # 6. Unreadable/corrupt Git blob lookup must fail closed (never silently ignored).
+            repo = root / "corrupt-git-repo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+            tracked_file = repo / "config.yaml"
+            tracked_file.write_text("safe: true\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "config.yaml"], check=True, capture_output=True)
+            oid = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", ":config.yaml"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            subprocess.run(
+                [
+                    "git", "-C", str(repo),
+                    "-c", "user.email=test@localhost",
+                    "-c", "user.name=test",
+                    "commit", "-q", "-m", "initial",
+                ],
+                check=True,
+            )
+            # Remove the loose object file so git cat-file blob fails.
+            obj_path = repo / ".git" / "objects" / oid[:2] / oid[2:]
+            self.assertTrue(obj_path.is_file())
+            obj_path.chmod(0o600)
+            obj_path.unlink()
+
+            for flag in ("--tracked", "--pending-commits"):
+                res_git = subprocess.run(
+                    ["python3", str(SECRET_SCANNER), flag, str(repo)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res_git.returncode, 2, f"{flag} must fail closed on missing git blob")
+                self.assertIn("failed to read git blob", res_git.stderr)
+
+    def test_config_backup_blocks_unsupported_binary_and_symlink_artifacts_inf3(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            repo = self._populate_synthetic_home(home)
+            env = os.environ.copy()
+            env.update({"HOME": str(home), "NOPUSH": "1"})
+
+            # 1. Opaque binary file in a synced data directory must be blocked before commit.
+            opaque = home / "exitmgr-app" / "data" / "opaque.dat"
+            opaque.write_bytes(b"\x00\x01\x02\xffopaque-binary-data")
+            blocked_bin = subprocess.run(
+                ["bash", str(CONFIG_BACKUP)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(blocked_bin.returncode, 0)
+            self.assertIn("unsupported-binary", blocked_bin.stderr)
+            opaque.unlink()
+
+            # 2. Symlink inside a synced directory must be blocked before commit.
+            clean_target = home / "scripts" / "real.sh"
+            clean_target.write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
+            (home / "scripts" / "linked.sh").symlink_to(clean_target)
+            blocked_link = subprocess.run(
+                ["bash", str(CONFIG_BACKUP)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(blocked_link.returncode, 0)
+            self.assertIn("symlink-rejected", blocked_link.stderr)
+            # Confirm no commit was created by either blocked run.
+            rev = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "--verify", "HEAD"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(rev.returncode, 0)
 
 
 class MonitoringInstallerPolicyTests(unittest.TestCase):

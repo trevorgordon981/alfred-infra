@@ -1,10 +1,29 @@
 #!/usr/bin/env python3
-"""Content-based secret scanner for config-backup Git snapshots.
+"""Fail-closed content-based secret scanner for config-backup Git snapshots.
 
 Dependency-free (Python 3 standard library only). Scans staged Git blobs,
 tracked repository files, pending unpushed commits, or explicit filesystem
 paths for embedded private keys, provider/API tokens, credentialed URLs, and
-structured config/plist/YAML/shell secrets.
+structured config/plist/JSON/YAML/shell secrets.
+
+Supported formats & fail-closed boundaries:
+- Decodes UTF-8 (with/without BOM), UTF-16 (LE/BE with BOM or BOM-less ASCII),
+  and UTF-32 (with BOM) text files.
+- Parses structured Apple Property Lists (both XML and binary `bplist00` via
+  `plistlib`) and JSON documents (`json`), inspecting secret key names and
+  embedded high-confidence token patterns recursively.
+- Fails closed on unreadable files, unreadable/corrupt Git blob lookups,
+  missing `--paths` targets, broken symlinks, symlinked directories, special
+  non-regular files, Git submodules/gitlinks, corrupt binary plists, and
+  unsupported binary/invalid-encoding blobs (unless explicitly allowlisted by
+  extension via `--allow-binary-ext`).
+- Optional `--reject-symlinks` blocks all filesystem and Git symlinks.
+- Filesystem directory walks (`--paths`) skip `.git` and `__pycache__` cache
+  directories; Git scans (`--staged`, `--tracked`, `--pending-commits`) inspect
+  every staged, tracked, or committed blob with zero path exclusions.
+- Scope note: pattern + structured-key scanning is defense-in-depth over
+  supported formats; it cannot mathematically prove absence of arbitrary
+  unlabelled or obfuscated inline credentials.
 
 Findings NEVER print the matched credential value (redacted to rule + location).
 """
@@ -12,11 +31,16 @@ Findings NEVER print the matched credential value (redacted to rule + location).
 from __future__ import annotations
 
 import argparse
+import codecs
+import json
+import os
+import plistlib
 import re
+import stat
 import subprocess
 import sys
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 
 PLACEHOLDER_RE = re.compile(
@@ -86,26 +110,30 @@ HIGH_CONFIDENCE_RULES: list[tuple[str, re.Pattern[str]]] = [
     ),
     (
         "credentialed-url",
-        re.compile(r"\bhttps?://[^/\s:@]+:([^/\s@]+)@[^\s\"']+"),
+        re.compile(
+            r"\b(?:https?|ftps?|sftp|postgres(?:ql)?|mysql|mariadb|redis|rediss|mongodb(?:\+srv)?|amqps?)://[^/\s:@]+:([^/\s@]+)@[^\s\"']+"
+        ),
     ),
 ]
 
 # Structured key/value assignment rule (YAML, JSON, .env, shell, INI).
+# Supports unquoted values and single/double-quoted values (including spaces).
 KV_SECRET_RE = re.compile(
     r"""(?ix)
     (?:^|[\s,{])
     ["']?
     ([A-Za-z0-9_.-]*(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|
-       bearer[_-]?token|bot[_-]?token|client[_-]?secret|webhook[_-]?secret|
-       signing[_-]?secret|private[_-]?key|password|passwd|db[_-]?pass|
-       slack[_-]?token|openai[_-]?key|anthropic[_-]?key|forgejo[_-]?token))
+       bearer[_-]?token|bot[_-]?token|refresh[_-]?token|client[_-]?secret|
+       webhook[_-]?secret|signing[_-]?secret|session[_-]?secret|jwt[_-]?secret|
+       encryption[_-]?key|master[_-]?key|private[_-]?key|password|passwd|
+       db[_-]?pass|slack[_-]?token|openai[_-]?key|anthropic[_-]?key|forgejo[_-]?token))
     ["']?
     \s*[:=]\s*
-    (["']?)([^"'\s#,;}{]+)\2
+    (?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s#,;}{"']+))
     """
 )
 
-# macOS LaunchAgent plist <key>...</key><string>...</string> secret rule.
+# macOS LaunchAgent plist <key>...</key><string>...</string> secret rule (fallback for XML fragments).
 PLIST_SECRET_RE = re.compile(
     r"""(?isx)
     <key>\s*
@@ -114,6 +142,24 @@ PLIST_SECRET_RE = re.compile(
     <string>\s*([^<]+?)\s*</string>
     """
 )
+
+STRUCTURED_SECRET_KEY_RE = re.compile(
+    r"(?i)^[A-Za-z0-9_.-]*(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|"
+    r"bearer[_-]?token|bot[_-]?token|refresh[_-]?token|client[_-]?secret|webhook[_-]?secret|"
+    r"signing[_-]?secret|session[_-]?secret|jwt[_-]?secret|encryption[_-]?key|master[_-]?key|"
+    r"private[_-]?key|password|passwd|db[_-]?pass|slack[_-]?token|openai[_-]?key|"
+    r"anthropic[_-]?key|forgejo[_-]?token)$"
+)
+
+PLIST_SECRET_KEY_RE = re.compile(
+    r"(?i)^[A-Za-z0-9_.-]*(?:API[_-]?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE[_-]?KEY|AUTH)$"
+)
+
+NON_SECRET_KEY_SUFFIX_RE = re.compile(
+    r"(?:file|path|dir|env|var|name|header|label|length|bytes)$", re.I
+)
+
+ASCII_RUN_RE = re.compile(rb"[\x20-\x7e\t\r\n]{8,}")
 
 
 def _is_placeholder(value: str) -> bool:
@@ -135,17 +181,169 @@ def _is_placeholder(value: str) -> bool:
     return False
 
 
-def _looks_binary(data: bytes) -> bool:
-    return b"\x00" in data[:4096]
-
-
-def scan_bytes(label: str, data: bytes) -> list[str]:
-    """Scan a single blob and return redacted findings."""
-    if not data or _looks_binary(data):
-        return []
-    text = data.decode("utf-8", errors="replace")
+def _scan_high_confidence_text(label: str, text: str, *, line_offset: int = 1, prefix: str = "") -> list[str]:
     findings: list[str] = []
+    for idx, line in enumerate(text.splitlines(), start=line_offset):
+        for rule_name, pattern in HIGH_CONFIDENCE_RULES:
+            match = pattern.search(line)
+            if not match:
+                continue
+            if rule_name in ("http-auth-header", "credentialed-url"):
+                candidate = match.group(1)
+                if _is_placeholder(candidate):
+                    continue
+            findings.append(f"{label}:{idx}: {prefix}{rule_name} (redacted)")
+    return findings
 
+
+def _scan_structured_obj(
+    label: str,
+    obj: Any,
+    *,
+    source: str,
+    key_pattern: re.Pattern[str],
+    key_path: str = "",
+) -> list[str]:
+    findings: list[str] = []
+    if isinstance(obj, dict):
+        for raw_key, val in obj.items():
+            key_str = str(raw_key)
+            full_key = f"{key_path}.{key_str}" if key_path else key_str
+            is_secret_key = bool(
+                key_pattern.match(key_str) and not NON_SECRET_KEY_SUFFIX_RE.search(key_str)
+            )
+            if isinstance(val, str):
+                if is_secret_key and not _is_placeholder(val):
+                    findings.append(f"{label}:0: {source}-secret[{full_key}] (redacted)")
+                findings.extend(
+                    _scan_high_confidence_text(label, val, line_offset=0, prefix=f"{source}:")
+                )
+            elif isinstance(val, (bytes, bytearray)):
+                raw_bytes = bytes(val)
+                decoded = _try_decode_text(raw_bytes)
+                if decoded is not None:
+                    if is_secret_key and not _is_placeholder(decoded):
+                        findings.append(f"{label}:0: {source}-secret[{full_key}] (redacted)")
+                    findings.extend(
+                        _scan_high_confidence_text(label, decoded, line_offset=0, prefix=f"{source}:")
+                    )
+                else:
+                    if is_secret_key and len(raw_bytes) >= 8:
+                        findings.append(f"{label}:0: {source}-binary-secret[{full_key}] (redacted)")
+                    findings.extend(_scan_binary_ascii_runs(label, raw_bytes))
+            elif isinstance(val, (dict, list, tuple)):
+                findings.extend(
+                    _scan_structured_obj(
+                        label,
+                        val,
+                        source=source,
+                        key_pattern=key_pattern,
+                        key_path=full_key,
+                    )
+                )
+    elif isinstance(obj, (list, tuple)):
+        for idx, item in enumerate(obj):
+            item_key = f"{key_path}[{idx}]"
+            if isinstance(item, str):
+                findings.extend(
+                    _scan_high_confidence_text(label, item, line_offset=0, prefix=f"{source}:")
+                )
+            elif isinstance(item, (bytes, bytearray)):
+                raw_bytes = bytes(item)
+                decoded = _try_decode_text(raw_bytes)
+                if decoded is not None:
+                    findings.extend(
+                        _scan_high_confidence_text(label, decoded, line_offset=0, prefix=f"{source}:")
+                    )
+                else:
+                    findings.extend(_scan_binary_ascii_runs(label, raw_bytes))
+            elif isinstance(item, (dict, list, tuple)):
+                findings.extend(
+                    _scan_structured_obj(
+                        label,
+                        item,
+                        source=source,
+                        key_pattern=key_pattern,
+                        key_path=item_key,
+                    )
+                )
+    return findings
+
+
+def _detect_bomless_utf16(data: bytes) -> str | None:
+    """Detect BOM-less UTF-16 LE/BE text composed primarily of ASCII code points."""
+    sample = data[:4096]
+    if len(sample) < 4 or len(data) % 2 != 0:
+        return None
+    even = sample[0::2]
+    odd = sample[1::2]
+    pairs = len(even)
+    if pairs < 2:
+        return None
+
+    def _is_ascii_text_byte(b: int) -> bool:
+        return b in (9, 10, 13) or 32 <= b <= 126
+
+    odd_nuls = odd.count(0)
+    even_nuls = even.count(0)
+    if odd_nuls / pairs >= 0.7 and sum(_is_ascii_text_byte(b) for b in even) / pairs >= 0.7:
+        encoding = "utf-16-le"
+    elif even_nuls / pairs >= 0.7 and sum(_is_ascii_text_byte(b) for b in odd) / pairs >= 0.7:
+        encoding = "utf-16-be"
+    else:
+        return None
+    try:
+        text = data.decode(encoding, errors="strict")
+    except UnicodeDecodeError:
+        return None
+    if "\x00" in text:
+        return None
+    return text
+
+
+def _try_decode_text(data: bytes) -> str | None:
+    """Decode UTF-8/UTF-16/UTF-32 text strictly; return None for binary/invalid data."""
+    if not data:
+        return ""
+    if data.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+        try:
+            text = data.decode("utf-32", errors="strict")
+        except UnicodeDecodeError:
+            return None
+        return None if "\x00" in text else text
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        try:
+            text = data.decode("utf-16", errors="strict")
+        except UnicodeDecodeError:
+            return None
+        return None if "\x00" in text else text
+    if data.startswith(codecs.BOM_UTF8):
+        try:
+            text = data.decode("utf-8-sig", errors="strict")
+        except UnicodeDecodeError:
+            return None
+        return None if "\x00" in text else text
+
+    if b"\x00" in data:
+        return _detect_bomless_utf16(data)
+
+    try:
+        return data.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return None
+
+
+def _scan_binary_ascii_runs(label: str, data: bytes) -> list[str]:
+    """Scan printable ASCII runs inside opaque binary blobs for high-confidence secrets."""
+    findings: list[str] = []
+    for run in ASCII_RUN_RE.findall(data):
+        text = run.decode("ascii", errors="ignore")
+        findings.extend(_scan_high_confidence_text(label, text, line_offset=0, prefix="binary-embedded:"))
+    return findings
+
+
+def _scan_text(label: str, text: str) -> list[str]:
+    findings: list[str] = []
     for lineno, line in enumerate(text.splitlines(), start=1):
         for rule_name, pattern in HIGH_CONFIDENCE_RULES:
             match = pattern.search(line)
@@ -159,9 +357,8 @@ def scan_bytes(label: str, data: bytes) -> list[str]:
 
         for match in KV_SECRET_RE.finditer(line):
             key_name = match.group(1)
-            val = match.group(3)
-            # Ignore key names that clearly refer to paths/files rather than values.
-            if re.search(r"(?:file|path|dir|env|var|name|header|label|length|bytes)$", key_name, re.I):
+            val = match.group(2) or match.group(3) or match.group(4) or ""
+            if NON_SECRET_KEY_SUFFIX_RE.search(key_name):
                 continue
             if _is_placeholder(val):
                 continue
@@ -177,6 +374,93 @@ def scan_bytes(label: str, data: bytes) -> list[str]:
         lineno = text.count("\n", 0, match.start()) + 1
         findings.append(f"{label}:{lineno}: plist-secret[{key_name}] (redacted)")
 
+    return findings
+
+
+def _normalize_ext(path_hint: str | None) -> str:
+    if not path_hint:
+        return ""
+    return Path(path_hint).suffix.lower()
+
+
+def scan_bytes(
+    label: str,
+    data: bytes,
+    *,
+    path_hint: str | None = None,
+    allow_binary_exts: frozenset[str] = frozenset(),
+) -> list[str]:
+    """Scan a single blob and return redacted findings.
+
+    Fails closed on corrupt binary plists and unsupported binary/invalid-encoding
+    blobs unless the file extension is explicitly listed in ``allow_binary_exts``.
+    """
+    if not data:
+        return []
+
+    ext = _normalize_ext(path_hint or label)
+    findings: list[str] = []
+
+    # 1. Binary Apple Property List (`bplist00`) — parse natively via plistlib.
+    if data.startswith(b"bplist00"):
+        try:
+            parsed_plist = plistlib.loads(data)
+        except Exception:
+            return [f"{label}:0: corrupt-binary-plist (unscannable; fail-closed)"]
+        findings.extend(
+            _scan_structured_obj(
+                label,
+                parsed_plist,
+                source="plist",
+                key_pattern=PLIST_SECRET_KEY_RE,
+            )
+        )
+        return list(dict.fromkeys(findings))
+
+    # 2. Decode supported text encodings (UTF-8, UTF-16 LE/BE, UTF-32).
+    text = _try_decode_text(data)
+    if text is None:
+        findings.extend(_scan_binary_ascii_runs(label, data))
+        if ext not in allow_binary_exts:
+            findings.append(
+                f"{label}:0: unsupported-binary-or-invalid-encoding (fail-closed; unscannable format)"
+            )
+        return list(dict.fromkeys(findings))
+
+    # 3. Structured format parsing for XML plists and JSON documents.
+    if ext == ".plist" or "<plist" in text[:512]:
+        try:
+            parsed_xml_plist = plistlib.loads(text.encode("utf-8"))
+        except Exception:
+            parsed_xml_plist = None
+        if parsed_xml_plist is not None:
+            findings.extend(
+                _scan_structured_obj(
+                    label,
+                    parsed_xml_plist,
+                    source="plist",
+                    key_pattern=PLIST_SECRET_KEY_RE,
+                )
+            )
+
+    if ext == ".json":
+        try:
+            parsed_json = json.loads(text)
+        except Exception:
+            parsed_json = None
+        if parsed_json is not None:
+            findings.extend(
+                _scan_structured_obj(
+                    label,
+                    parsed_json,
+                    source="json",
+                    key_pattern=STRUCTURED_SECRET_KEY_RE,
+                )
+            )
+
+    # 4. Full line-based & pattern text scanning.
+    findings.extend(_scan_text(label, text))
+
     # Deduplicate preserving order.
     return list(dict.fromkeys(findings))
 
@@ -189,37 +473,144 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
     )
 
 
-def scan_staged(repo: Path) -> list[str]:
-    proc = _git(repo, "diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z")
+def _read_git_blob_strict(repo: Path, oid: str, context: str) -> bytes:
+    blob = _git(repo, "cat-file", "blob", oid)
+    if blob.returncode != 0:
+        err = blob.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"failed to read git blob {oid} ({context}): {err or 'git cat-file failed'}")
+    return blob.stdout
+
+
+def _scan_git_entry(
+    repo: Path,
+    *,
+    scope: str,
+    mode: str,
+    oid: str,
+    rel: str,
+    allow_binary_exts: frozenset[str],
+    reject_symlinks: bool,
+) -> list[str]:
+    label = f"{scope}:{rel}"
+    if mode == "160000":
+        return [f"{label}:0: unsupported-gitlink-submodule (fail-closed; unscannable)"]
+    if mode == "120000":
+        raw_target = _read_git_blob_strict(repo, oid, label)
+        findings: list[str] = []
+        if reject_symlinks:
+            findings.append(f"{label}:0: symlink-rejected (refusing symlink in backup repo)")
+        findings.extend(
+            scan_bytes(label, raw_target, path_hint=rel, allow_binary_exts=allow_binary_exts)
+        )
+        return list(dict.fromkeys(findings))
+
+    data = _read_git_blob_strict(repo, oid, label)
+    return scan_bytes(label, data, path_hint=rel, allow_binary_exts=allow_binary_exts)
+
+
+def _iter_git_raw_z_entries(raw_stdout: bytes) -> Iterable[tuple[str, str, str]]:
+    """Parse `git diff --raw --no-renames -z` or `git diff-tree --raw --no-renames -z` output.
+
+    Yields `(new_mode, new_oid, rel_path)` tuples.
+    """
+    tokens = raw_stdout.split(b"\x00")
+    idx = 0
+    total = len(tokens)
+    while idx < total:
+        header_b = tokens[idx]
+        idx += 1
+        if not header_b:
+            continue
+        header = header_b.decode("utf-8", errors="replace")
+        if not header.startswith(":"):
+            raise RuntimeError(f"unexpected git --raw record header: {header!r}")
+        parts = header[1:].split()
+        if len(parts) < 5:
+            raise RuntimeError(f"malformed git --raw record header: {header!r}")
+        new_mode = parts[1]
+        new_oid = parts[3]
+        status = parts[4]
+        if idx >= total:
+            raise RuntimeError("truncated git --raw path list")
+        rel = tokens[idx].decode("utf-8", errors="replace")
+        idx += 1
+        if status.startswith(("R", "C")):
+            # Should not happen with --no-renames, but consume destination path safely.
+            if idx >= total:
+                raise RuntimeError("truncated git --raw rename destination")
+            rel = tokens[idx].decode("utf-8", errors="replace")
+            idx += 1
+        yield new_mode, new_oid, rel
+
+
+def scan_staged(
+    repo: Path,
+    *,
+    allow_binary_exts: frozenset[str] = frozenset(),
+    reject_symlinks: bool = False,
+) -> list[str]:
+    proc = _git(repo, "diff", "--cached", "--raw", "--no-renames", "--diff-filter=ACMR", "-z")
     if proc.returncode != 0:
         raise RuntimeError(f"git diff --cached failed: {proc.stderr.decode(errors='replace')}")
     findings: list[str] = []
-    for raw_path in proc.stdout.split(b"\x00"):
-        if not raw_path:
-            continue
-        rel = raw_path.decode("utf-8", errors="replace")
-        blob = _git(repo, "show", f":{rel}")
-        if blob.returncode == 0:
-            findings.extend(scan_bytes(f"staged:{rel}", blob.stdout))
+    for mode, oid, rel in _iter_git_raw_z_entries(proc.stdout):
+        findings.extend(
+            _scan_git_entry(
+                repo,
+                scope="staged",
+                mode=mode,
+                oid=oid,
+                rel=rel,
+                allow_binary_exts=allow_binary_exts,
+                reject_symlinks=reject_symlinks,
+            )
+        )
     return findings
 
 
-def scan_tracked(repo: Path) -> list[str]:
-    proc = _git(repo, "ls-files", "-z")
+def scan_tracked(
+    repo: Path,
+    *,
+    allow_binary_exts: frozenset[str] = frozenset(),
+    reject_symlinks: bool = False,
+) -> list[str]:
+    proc = _git(repo, "ls-files", "--stage", "-z")
     if proc.returncode != 0:
         raise RuntimeError(f"git ls-files failed: {proc.stderr.decode(errors='replace')}")
     findings: list[str] = []
-    for raw_path in proc.stdout.split(b"\x00"):
-        if not raw_path:
+    for record in proc.stdout.split(b"\x00"):
+        if not record:
             continue
-        rel = raw_path.decode("utf-8", errors="replace")
-        blob = _git(repo, "show", f":{rel}")
-        if blob.returncode == 0:
-            findings.extend(scan_bytes(f"tracked:{rel}", blob.stdout))
+        meta_b, sep, path_b = record.partition(b"\t")
+        if not sep:
+            raise RuntimeError("malformed git ls-files --stage record")
+        meta = meta_b.decode("ascii", errors="replace").split()
+        if len(meta) < 3:
+            raise RuntimeError(f"malformed git ls-files --stage metadata: {meta!r}")
+        mode, oid = meta[0], meta[1]
+        rel = path_b.decode("utf-8", errors="replace")
+        findings.extend(
+            _scan_git_entry(
+                repo,
+                scope="tracked",
+                mode=mode,
+                oid=oid,
+                rel=rel,
+                allow_binary_exts=allow_binary_exts,
+                reject_symlinks=reject_symlinks,
+            )
+        )
     return findings
 
 
-def scan_pending_commits(repo: Path, remote: str, branch: str) -> list[str]:
+def scan_pending_commits(
+    repo: Path,
+    remote: str,
+    branch: str,
+    *,
+    allow_binary_exts: frozenset[str] = frozenset(),
+    reject_symlinks: bool = False,
+) -> list[str]:
     remote_ref = f"refs/remotes/{remote}/{branch}"
     ref_check = _git(repo, "rev-parse", "--verify", "--quiet", remote_ref)
     if ref_check.returncode == 0:
@@ -241,36 +632,143 @@ def scan_pending_commits(repo: Path, remote: str, branch: str) -> list[str]:
             continue
         short_sha = sha[:12]
         tree = _git(
-            repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root",
-            "--diff-filter=ACMR", "-z", sha,
+            repo,
+            "diff-tree",
+            "--no-commit-id",
+            "-r",
+            "--root",
+            "--raw",
+            "--no-renames",
+            "--diff-filter=ACMR",
+            "-z",
+            sha,
         )
         if tree.returncode != 0:
             raise RuntimeError(f"git diff-tree failed for {short_sha}")
-        for raw_path in tree.stdout.split(b"\x00"):
-            if not raw_path:
-                continue
-            rel = raw_path.decode("utf-8", errors="replace")
-            blob = _git(repo, "show", f"{sha}:{rel}")
-            if blob.returncode == 0:
-                findings.extend(scan_bytes(f"commit:{short_sha}:{rel}", blob.stdout))
+        for mode, oid, rel in _iter_git_raw_z_entries(tree.stdout):
+            findings.extend(
+                _scan_git_entry(
+                    repo,
+                    scope=f"commit:{short_sha}",
+                    mode=mode,
+                    oid=oid,
+                    rel=rel,
+                    allow_binary_exts=allow_binary_exts,
+                    reject_symlinks=reject_symlinks,
+                )
+            )
     return findings
 
 
-def scan_paths(paths: Iterable[Path]) -> list[str]:
+def _scan_fs_file(
+    path: Path,
+    *,
+    allow_binary_exts: frozenset[str],
+    reject_symlinks: bool,
+) -> list[str]:
+    try:
+        lstat_res = os.lstat(path)
+    except OSError as exc:
+        raise RuntimeError(f"cannot stat scan target {path}: {exc}") from exc
+
+    mode = lstat_res.st_mode
+    if stat.S_ISLNK(mode):
+        if reject_symlinks:
+            return [f"{path}:0: symlink-rejected (refusing to follow symlink)"]
+        try:
+            target_stat = os.stat(path)
+        except OSError as exc:
+            raise RuntimeError(f"broken or unreadable symlink {path}: {exc}") from exc
+        if stat.S_ISDIR(target_stat.st_mode):
+            return [f"{path}:0: symlink-directory-unscanned (fail-closed; refusing directory symlink)"]
+        if not stat.S_ISREG(target_stat.st_mode):
+            raise RuntimeError(f"symlink points to unsupported special file: {path}")
+        return scan_bytes(
+            str(path),
+            path.read_bytes(),
+            path_hint=str(path),
+            allow_binary_exts=allow_binary_exts,
+        )
+
+    if stat.S_ISREG(mode):
+        return scan_bytes(
+            str(path),
+            path.read_bytes(),
+            path_hint=str(path),
+            allow_binary_exts=allow_binary_exts,
+        )
+
+    raise RuntimeError(f"unsupported non-regular file cannot be scanned: {path}")
+
+
+def scan_paths(
+    paths: Iterable[Path],
+    *,
+    allow_binary_exts: frozenset[str] = frozenset(),
+    reject_symlinks: bool = False,
+) -> list[str]:
     findings: list[str] = []
     for target in paths:
-        if target.is_dir():
-            for child in sorted(target.rglob("*")):
-                if ".git" in child.parts or not child.is_file():
-                    continue
-                findings.extend(scan_bytes(str(child), child.read_bytes()))
-        elif target.is_file():
-            findings.extend(scan_bytes(str(target), target.read_bytes()))
+        try:
+            lstat_res = os.lstat(target)
+        except OSError as exc:
+            raise RuntimeError(f"scan path is missing or unreadable: {target} ({exc})") from exc
+
+        if stat.S_ISDIR(lstat_res.st_mode):
+            def _on_walk_error(err: OSError) -> None:
+                raise RuntimeError(f"directory traversal error while scanning {target}: {err}") from err
+
+            for dirpath, dirnames, filenames in os.walk(
+                target, topdown=True, followlinks=False, onerror=_on_walk_error
+            ):
+                dirnames[:] = sorted(d for d in dirnames if d not in (".git", "__pycache__"))
+                base = Path(dirpath)
+                # Detect symlinked directories inside the tree (os.walk puts them in dirnames).
+                for dname in list(dirnames):
+                    dpath = base / dname
+                    if dpath.is_symlink():
+                        dirnames.remove(dname)
+                        findings.extend(
+                            _scan_fs_file(
+                                dpath,
+                                allow_binary_exts=allow_binary_exts,
+                                reject_symlinks=reject_symlinks,
+                            )
+                        )
+                for fname in sorted(filenames):
+                    fpath = base / fname
+                    findings.extend(
+                        _scan_fs_file(
+                            fpath,
+                            allow_binary_exts=allow_binary_exts,
+                            reject_symlinks=reject_symlinks,
+                        )
+                    )
+        else:
+            findings.extend(
+                _scan_fs_file(
+                    target,
+                    allow_binary_exts=allow_binary_exts,
+                    reject_symlinks=reject_symlinks,
+                )
+            )
     return findings
+
+
+def _parse_allow_binary_exts(raw: str) -> frozenset[str]:
+    exts: set[str] = set()
+    for part in raw.split(","):
+        cleaned = part.strip().lower()
+        if not cleaned:
+            continue
+        if not cleaned.startswith("."):
+            cleaned = f".{cleaned}"
+        exts.add(cleaned)
+    return frozenset(exts)
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Content-based secret scanner")
+    parser = argparse.ArgumentParser(description="Fail-closed content-based secret scanner")
     parser.add_argument("--staged", type=Path, help="Scan staged blobs in git repo")
     parser.add_argument("--tracked", type=Path, help="Scan all tracked index blobs in git repo")
     parser.add_argument(
@@ -281,27 +779,64 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--remote", default="origin", help="Remote name for --pending-commits")
     parser.add_argument("--branch", default="main", help="Branch name for --pending-commits")
     parser.add_argument("--paths", nargs="*", type=Path, help="Scan filesystem files/directories")
+    parser.add_argument(
+        "--reject-symlinks",
+        action="store_true",
+        help="Block all filesystem and Git symlinks instead of scanning symlink targets",
+    )
+    parser.add_argument(
+        "--allow-binary-ext",
+        default="",
+        help="Comma-separated extensions (e.g. .png,.jpg) exempted from fail-closed binary rejection",
+    )
     args = parser.parse_args(argv)
 
     if not any([args.staged, args.tracked, args.pending_commits, args.paths]):
         parser.error("provide at least one of --staged, --tracked, --pending-commits, or --paths")
 
+    allow_binary_exts = _parse_allow_binary_exts(args.allow_binary_ext)
     findings: list[str] = []
     try:
         if args.staged:
-            findings.extend(scan_staged(args.staged))
+            findings.extend(
+                scan_staged(
+                    args.staged,
+                    allow_binary_exts=allow_binary_exts,
+                    reject_symlinks=args.reject_symlinks,
+                )
+            )
         if args.tracked:
-            findings.extend(scan_tracked(args.tracked))
+            findings.extend(
+                scan_tracked(
+                    args.tracked,
+                    allow_binary_exts=allow_binary_exts,
+                    reject_symlinks=args.reject_symlinks,
+                )
+            )
         if args.pending_commits:
-            findings.extend(scan_pending_commits(args.pending_commits, args.remote, args.branch))
+            findings.extend(
+                scan_pending_commits(
+                    args.pending_commits,
+                    args.remote,
+                    args.branch,
+                    allow_binary_exts=allow_binary_exts,
+                    reject_symlinks=args.reject_symlinks,
+                )
+            )
         if args.paths:
-            findings.extend(scan_paths(args.paths))
+            findings.extend(
+                scan_paths(
+                    args.paths,
+                    allow_binary_exts=allow_binary_exts,
+                    reject_symlinks=args.reject_symlinks,
+                )
+            )
     except Exception as exc:
         print(f"[secret-scan] ERROR: {exc}", file=sys.stderr)
         return 2
 
     if findings:
-        print("[secret-scan] BLOCKED: potential credential(s) detected:", file=sys.stderr)
+        print("[secret-scan] BLOCKED: potential credential(s) or unscannable artifact(s) detected:", file=sys.stderr)
         for item in dict.fromkeys(findings):
             print(f"  - {item}", file=sys.stderr)
         return 1

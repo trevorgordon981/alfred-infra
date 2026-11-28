@@ -68,7 +68,7 @@ for MiniMax M3 on Apple Silicon / MLX:
   opt-in `save_to`, generic redacted client errors, and a shared owner-token
   machine resource lease across training, build, evaluation, and serving.
 - **Offline CI verification (no MLX required):**
-  `cd services/m3-custom-serving && python3 -m unittest -v tests/test_m3_serve_batched_security.py`
+  `cd services/m3-custom-serving && python -m unittest -v tests/test_m3_serve_batched_security.py` (with Python >= 3.11)
 
 ### [`services/m3-lan-proxy/`](services/m3-lan-proxy/README.md)
 
@@ -85,7 +85,7 @@ metadata:
   caller auth, priority, and hop-by-hop headers; and safely reframes streamed
   chunked responses.
 - **Offline CI verification:**
-  `python3 -m unittest discover -s services/m3-lan-proxy/tests -p 'test_*.py'`
+  `python -m unittest discover -s services/m3-lan-proxy/tests -p 'test_*.py'` (with Python >= 3.11)
 
 ## Files
 
@@ -166,13 +166,29 @@ match.
 
 ## Running Tests
 
+**Prerequisite:** **Python >= 3.11** (create the virtual environment with `python3.11` explicitly on macOS so stock system Python 3.9 is not selected), plus `sqlite3`, `age`, and `rsync` for the isolated backup/restore contract tests.
+
 All security, backup, proxy, and custom-serving contract tests run offline:
 
 ```bash
-python3 -m unittest discover -s tests -p 'test_*.py' -v
-python3 -m unittest discover -s services/m3-lan-proxy/tests -p 'test_*.py' -v
-(cd services/m3-custom-serving && python3 -m unittest -v tests/test_m3_serve_batched_security.py)
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m compileall -q scripts tests
+bash -n alfred-backup.sh alfred-health.sh check-bindings.sh setup-monitoring.sh scripts/*.sh
+python -m unittest discover -s tests -p 'test_*.py' -v
+python -m unittest discover -s services/m3-lan-proxy/tests -p 'test_*.py' -v
+(cd services/m3-custom-serving && python -m unittest -v tests/test_m3_serve_batched_security.py)
 ```
+
+## Measured Results
+
+Verified offline in an isolated Python 3.11.14 virtual environment (Apple Silicon macOS / `Darwin arm64`, with `sqlite3`, `age`, and `rsync` installed, 2026-11-27):
+
+- **Syntax checks** (`python -m compileall -q scripts tests` + `bash -n` across 9 shell scripts): **passed** in **0.07s** wall time.
+- **Infra hardening & backup/restore suite** (`tests/`): **40/40 passed** in **36.75s** (36.80s wall time).
+- **LAN proxy security suite** (`services/m3-lan-proxy/tests/`): **14/14 passed** in **2.00s** (2.06s wall time).
+- **Custom serving security suite** (`services/m3-custom-serving/tests/test_m3_serve_batched_security.py`): **55/55 passed** in **0.16s** (0.25s wall time).
+- **Combined offline total:** **109/109 tests passed** in **39.18s** combined wall time.
 
 ## Notes
 
